@@ -527,6 +527,11 @@ class Hardening(FolderSettings):
         self.assertEqual(self.status_of(reply), 403)
         self.assertEqual(self.items.qsize(), 0)
 
+    def test_a_foreign_host_cannot_read_the_status_page(self):
+        port = self.serving()
+        reply = self.raw(port, f"GET /status HTTP/1.1\r\nHost: rebind.example:{port}\r\n\r\n".encode("ascii"))
+        self.assertEqual(self.status_of(reply), 403)
+
     def test_a_body_over_the_cap_is_refused(self):
         port = self.serving()
         head = (f"POST /say HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n"
@@ -553,11 +558,6 @@ class Hardening(FolderSettings):
         self.assertNotIn("file:", text)
         self.assertNotIn("secrets", text)
         self.assertEqual({entry["key"] for entry in json.loads(text)["sources"]}, {"missing"})
-
-    def test_the_log_never_carries_the_reply(self):
-        said = "a sentence that must not end up in the log"
-        self.assertEqual(talkback._without_reply(f"console: did not speak (Error('{said}'))", said),
-                         "console: did not speak (Error('[reply text]'))")
 
     def test_a_broken_settings_file_is_set_aside(self):
         talkback.SETTINGS.write_text("{not json", encoding="utf-8")

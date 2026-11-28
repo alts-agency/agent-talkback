@@ -98,13 +98,12 @@ def startup_enabled():
     return startup_link().is_file()
 
 
-def _quoted(text):
-    """One PowerShell single-quoted string: `'` is doubled, nothing else is interpreted."""
-    return "'" + str(text).replace("'", "''") + "'"
+_quoted = send.quoted               # one quoting rule for both PowerShell calls
 
 
 def _encoded(script):
-    """-EncodedCommand: the script is passed as base64, so no quoting rule or shell ever sees the paths."""
+    """-EncodedCommand: the script is passed as base64, so no command-line quoting or shell touches it. A path inside
+    the script still goes through _quoted()."""
     return base64.b64encode(script.encode("utf-16-le")).decode("ascii")
 
 

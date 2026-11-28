@@ -33,11 +33,13 @@ These are verified before every release:
 5. `settings.json` is written atomically; a corrupt file is kept as `settings.bad.json`, logged, and replaced with
    defaults instead of preventing startup.
 6. `talkback.log` never contains reply text, not even inside a logged exception. A test proves it with a canary.
-7. No shell command is built by pasting a path into a string; the auto-start call passes an encoded command.
+7. Every path put into a PowerShell command is quoted so it stays data, and the command is passed encoded.
 8. Runtime dependencies are pinned, and `pip-audit` runs in CI.
 
-Tests cover guarantees 1, 2, 4, 5 and 6 (class `Hardening` in `tests/test_setup.py`) and the encoded auto-start call in
-7 (class `StartedWith` in `tests/test_send.py`). CI checks guarantee 8. Guarantee 3 has no test.
+Tests cover guarantees 1, 2, 4 and 5 (class `Hardening` in `tests/test_setup.py`) and the encoded auto-start call in
+7 (class `StartedWith` in `tests/test_send.py`). In `tests/test_security.py`, class `Guarantee3PrivateAudio` covers
+guarantee 3, class `F4ReplyTextInTheLog` guarantee 6 and class `F5CurlyQuoteInAPath` the quoting in 7. CI checks
+guarantee 8.
 
 ## Reporting a vulnerability
 Open a private security advisory on the GitHub repository (Security → Report a vulnerability). Do not open a public

@@ -89,14 +89,20 @@ def start_talkback():
     on a message box, because this runs while an agent is finishing a reply.
     """
     command = f'"{pythonw()}" "{HERE / "talkback.py"}" --quiet'
-    script = ("Invoke-CimMethod Win32_Process -MethodName Create -Arguments @{CommandLine="
-              + "'" + command.replace("'", "''") + "'}")
+    script = "Invoke-CimMethod Win32_Process -MethodName Create -Arguments @{CommandLine=" + quoted(command) + "}"
     subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", _encoded(script)],
                    capture_output=True, creationflags=0x08000000)
 
 
+def quoted(text):
+    """One PowerShell single-quoted string, nothing in it interpreted. PowerShell also ends such a string at the curly
+    quotes U+2018 to U+201B, so all five are doubled."""
+    return "'" + re.sub("(['\u2018\u2019\u201a\u201b])", r"\1\1", str(text)) + "'"
+
+
 def _encoded(script):
-    """PowerShell's -EncodedCommand: base64 UTF-16, so no quoting rule ever sees a path."""
+    """PowerShell's -EncodedCommand: base64 UTF-16, so no command-line quoting touches the script. A path inside the
+    script still goes through quoted()."""
     return base64.b64encode(script.encode("utf-16-le")).decode("ascii")
 
 

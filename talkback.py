@@ -424,17 +424,23 @@ def upgrade(saved, version):
     return saved
 
 
+def _fits_a_header(key):
+    """Whether a key can go into an HTTP header. For one that cannot, the error quotes the whole key."""
+    return key.isascii() and key.isprintable()
+
+
 def key_for(entry):
     """The key a source needs, or ''. `file:` is read every time, so a new key needs no restart."""
     kind, _, where = str(entry.get("key") or "").partition(":")
+    key = ""
     if kind == "env":
-        return os.environ.get(where, "").strip()
-    if kind == "file":
-        try:
-            return _key_path(entry).read_text(encoding="utf-8").strip()
-        except (OSError, AttributeError):
-            return ""
-    return ""
+        key = os.environ.get(where, "").strip()
+    elif kind == "file":
+        try:                                       # utf-8-sig: some editors start a file with a byte order mark
+            key = _key_path(entry).read_text(encoding="utf-8-sig").strip()
+        except (OSError, AttributeError, UnicodeError):
+            pass
+    return key if _fits_a_header(key) else ""
 
 
 def can_speak(entry):
@@ -465,8 +471,8 @@ def save_secret(source_id, key):
     value = str(key or "").strip()
     if not value:
         raise ValueError("that is an empty key")
-    if "\n" in value or "\r" in value:
-        raise ValueError("a key is one line of text")
+    if not _fits_a_header(value):
+        raise ValueError("a key is one line of plain letters, digits and symbols")
     path = secret_path(source_id)
     SECRETS.mkdir(exist_ok=True)
     path.write_text(value + "\n", encoding="utf-8")
@@ -668,15 +674,24 @@ class Settings:
 
 def log(line):
     """One line per item or error; never the reply text."""
+    line = "".join(c if c.isprintable() else " " for c in line)   # a caller's line break would forge a second line
     if LOG.exists() and LOG.stat().st_size > 200_000:
         os.replace(LOG, LOG.with_name(LOG.name + ".old"))
     with open(LOG, "a", encoding="utf-8") as f:
         f.write(datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S ") + line + "\n")
 
 
-def _without_reply(line, text):
-    """A log line with the reply taken out: talkback.log never holds what was said."""
-    return line.replace(text, "[reply text]") if text else line
+class TalkbackError(ValueError):
+    """A failure Talkback words itself, so the log may say it. Never put a key or reply text in one."""
+
+
+def _error_name(error):
+    """What the log may say about a failed reply: Talkback's own message, else the error's type and any HTTP status.
+    Never anyone else's message, which can quote the reply or the key, whole, in part or escaped."""
+    if isinstance(error, TalkbackError):
+        return str(error)
+    code = f" {error.code}" if isinstance(getattr(error, "code", None), int) else ""
+    return type(error).__name__ + code
 
 
 # ── Voices and playback ────────────────────────────────────────────────────────────────────────────
@@ -724,6 +739,16 @@ def _speech_request(entry, piece, fmt=None):
              "response_format": fmt or entry.get("format") or "wav"})
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None                                 # the 3xx is then raised as an HTTPError
+
+
+def _open_provider(request):
+    """Send a request that carries a key. No redirect is followed: urllib would take the key to the new address."""
+    return urllib.request.build_opener(_NoRedirect).open(request, timeout=20)
+
+
 def _cartesia_headers(key):
     return {"Authorization": f"Bearer {key}", "Cartesia-Version": CARTESIA_VERSION,
             "Content-Type": "application/json", "User-Agent": "talkback"}
@@ -747,11 +772,11 @@ def cartesia_voice_id(entry, key):
     if cached:
         return cached
     url = f"{_cartesia_origin(entry)}/voices?" + urllib.parse.urlencode({"q": voice, "limit": 100})
-    with urllib.request.urlopen(urllib.request.Request(url, headers=_cartesia_headers(key)), timeout=20) as resp:
+    with _open_provider(urllib.request.Request(url, headers=_cartesia_headers(key))) as resp:
         found = json.loads(resp.read().decode("utf-8")).get("data", [])
     match = next((item["id"] for item in found if str(item.get("name", "")).strip().casefold() == voice.casefold()), "")
     if not match:
-        raise ValueError(f"Cartesia has no voice named {voice!r}; use a voice id")
+        raise TalkbackError(f"Cartesia has no voice named {voice[:80]!r}; use a voice id")
     _CARTESIA_VOICES[voice.casefold()] = match
     return match
 
@@ -786,7 +811,7 @@ def openai_to_file(text, entry, key, path):
             url, payload = _speech_request(entry, piece, fmt)
             headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json", "User-Agent": "talkback"}
         req = urllib.request.Request(url, method="POST", data=json.dumps(payload).encode("utf-8"), headers=headers)
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with _open_provider(req) as resp:
             return resp.read(), resp.headers.get("Content-Type", "")
 
     def fetch(piece):
@@ -859,7 +884,7 @@ class Speaker(threading.Thread):
                 self.speak(item.get("text", ""), source, item.get("only", ""),
                            item.get("set", ""), item.get("voice", ""), item.get("talker"))
             except Exception as e:
-                log(f"{source}: FAILED {e}")
+                log(f"{source}: FAILED {_error_name(e)}")
 
     def speak(self, message, source, only="", set_name="", voice="", talker=None):
         """Speak this reply. `only` is the one source a test line may use; `set_name`/`voice` the one voice in it.
@@ -907,8 +932,8 @@ class Speaker(threading.Thread):
                     openai_to_file(text, request, key, path)
                 why = play(path, self.stop)
             except Exception as e:
-                log(_without_reply(f"{source}: {entry['id']}/{voice_set['name']} did not speak ({e!r}), {len(text)} chars; "
-                                   "the next source is tried", text))
+                log(f"{source}: {entry['id']}/{voice_set['name']} did not speak ({_error_name(e)}), {len(text)} chars; "
+                    "the next source is tried")
                 skipped.append(entry["id"] + " (failed)")
                 continue
             finally:
@@ -916,7 +941,7 @@ class Speaker(threading.Thread):
                     os.unlink(path)
             skipped_text = f"; skipped {', '.join(skipped)}" if skipped else ""
             log(f"{source}: spoke {how}, {len(text)} of {len(message)} chars, "
-                f"{entry['id']}/{voice_set['name']} {request['voice']}, {why}{skipped_text}")
+                f"{entry['id']}/{voice_set['name']} {request['voice'][:80]}, {why}{skipped_text}")
             if talker and not voice:       # a console test is not an agent being heard
                 self.settings.note_talker(talker)
             return
@@ -952,8 +977,8 @@ def make_handler(settings, speaker, on_change=None):
             if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
                 raise ValueError("application/json only")
             length = int(self.headers.get("Content-Length") or 0)
-            if length > MAX_BODY:
-                raise ValueError(f"body over {MAX_BODY} bytes")
+            if not 0 <= length <= MAX_BODY:          # read(-1) would take everything the client sends
+                raise ValueError(f"body over {MAX_BODY} bytes, or no real length")
             return json.loads(self.rfile.read(length).decode("utf-8"))
 
         def do_POST(self):
@@ -988,12 +1013,13 @@ def make_handler(settings, speaker, on_change=None):
                 set_name = str(body.get("set") or "")
                 voice = str(body.get("voice") or "")
                 talker = clean_talker(body.get("talker"))
+                source = str(body.get("source", "unknown"))[:60]    # only the log reads it
             except Exception:
                 return self.send_error(400, "send JSON {\"text\": ..., \"source\": ...}")
             if speaker.items.qsize() >= MAX_QUEUE:
-                log(f"{body.get('source', 'unknown')}: dropped, {speaker.items.qsize()} replies were waiting")
+                log(f"{source}: dropped, {speaker.items.qsize()} replies were waiting")
                 return self.send_error(429)
-            speaker.items.put({"text": text, "source": str(body.get("source", "unknown")),
+            speaker.items.put({"text": text, "source": source,
                                "only": only, "set": set_name, "voice": voice, "talker": talker})
             self.send_response(202)
             self.end_headers()

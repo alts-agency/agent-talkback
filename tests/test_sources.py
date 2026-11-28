@@ -493,7 +493,7 @@ class SpeechRequests(SettingsFile):
 
         entry = talkback.request_entry(self.openai(), talkback.active_set(self.openai()))
         path = self.dir / "speech.wav"
-        with mock.patch("urllib.request.urlopen", side_effect=endpoint):
+        with mock.patch("urllib.request.OpenerDirector.open", side_effect=endpoint):
             talkback.openai_to_file("hello", entry, "a-key", str(path))
         self.assertEqual(asked, ["wav", "pcm"])
         with wave.open(str(path)) as wav:
@@ -505,7 +505,7 @@ class SpeechRequests(SettingsFile):
             raise urllib.error.HTTPError(request.full_url, 401, "Unauthorized", {}, io.BytesIO(b"no"))
 
         entry = talkback.request_entry(self.openai(), talkback.active_set(self.openai()))
-        with mock.patch("urllib.request.urlopen", side_effect=broken) as urlopen:
+        with mock.patch("urllib.request.OpenerDirector.open", side_effect=broken) as urlopen:
             with self.assertRaises(urllib.error.HTTPError):
                 talkback.openai_to_file("hello", entry, "a-key", str(self.dir / "speech.wav"))
         self.assertEqual(urlopen.call_count, 1)
@@ -534,7 +534,7 @@ class Cartesia(unittest.TestCase):
         self.assertEqual(talkback.cartesia_voice_id(dict(self.ENTRY, voice=self.ID), "k"), self.ID)
         body = json.dumps({"data": [{"id": "other", "name": "Daniela"}, {"id": self.ID, "name": "Daniel"}]}).encode()
         talkback._CARTESIA_VOICES.clear()
-        with mock.patch("urllib.request.urlopen") as opened:
+        with mock.patch("urllib.request.OpenerDirector.open") as opened:
             opened.return_value.__enter__.return_value.read.return_value = body
             first = talkback.cartesia_voice_id(self.ENTRY, "k")
             second = talkback.cartesia_voice_id(self.ENTRY, "k")

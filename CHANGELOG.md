@@ -1,6 +1,27 @@
 # Changelog
 What a user of Talkback would notice. Format follows Keep a Changelog; versions follow semver.
 
+## [0.4.1] - 2026-11-28
+
+### Changed
+- When a voice fails, `talkback.log` now gives the kind of error and any HTTP status (`HTTPError 401`), not the
+  error's message. Talkback's own messages are still logged in full, such as a Cartesia voice name it cannot find.
+- Talkback no longer follows a redirect from a speech provider. If a provider or an endpoint you added answers with
+  one, the log shows its status and the next voice is tried. Enter the address it redirects to.
+- A key must be one line of plain ASCII text. Any other key counts as not set, and the setup window refuses to save it.
+- A long `source` or voice name is shortened in the log.
+
+### Fixed
+- Security: a key that could not be sent, such as one in a file with a second line, could be written to `talkback.log`.
+  If you ever had a key like that, delete `talkback.log` and `talkback.log.old` and replace the key with your provider.
+- A key file that starts with a byte order mark now works.
+- Security: a provider's redirect could send your key to another address.
+- Security: parts of a reply, or a whole reply with its characters escaped, could reach the log inside an error.
+- Security: a request with a negative length got past the 100 KB limit.
+- Security: a curly quote in a folder's name could make part of that path run as a PowerShell command when Talkback
+  was started or a shortcut was written or removed.
+- Security: a program on your machine could write extra lines into the log.
+
 ## [0.4.0] - 2026-11-27
 
 ### Added
