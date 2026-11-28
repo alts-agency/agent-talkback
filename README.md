@@ -184,8 +184,8 @@ one you changed.
 
 The icon is the Alts Agency chevron: white when Talkback speaks, grey when it is off.
 
-- Left-click switches speaking on or off at once. While it is off, replies are dropped, not saved for later. It is on
-  again after every restart. Hover over the icon to see the voice in use and whether it is on.
+- Left-click switches speaking on or off at once. While it is off, replies are dropped, not saved for later. It stays
+  as you left it after a restart. Hover over the icon to see the voice in use and whether it is on.
 - Right-click opens the menu. **Agent Talkback** is ticked while it speaks; click it to switch. Below it are
   `Running` or `Not running`, **Primary Voice** (provider, voice set, voice), **Open console**,
   **Interrupt current**, **Reload settings** and **Quit**. The provider and voice in use are ticked. The Microsoft

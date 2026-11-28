@@ -385,7 +385,7 @@ def from_v1(saved):
     if saved.get("microsoft_rate"):
         by_id["microsoft"]["rate"] = saved["microsoft_rate"]
     primary = "groq" if saved.get("groq_voice") and not saved.get("heygen_voice") else "openrouter"
-    return {"version": SETTINGS_VERSION, "enabled": True, "port": saved.get("port", 47800),
+    return {"version": SETTINGS_VERSION, "enabled": saved.get("enabled") is not False, "port": saved.get("port", 47800),
             "primary": primary, "sources": sources}
 
 
@@ -592,7 +592,7 @@ class Settings:
         talkers, problems = clean_talkers(saved.get("talkers"),
                                           next((entry for entry in sources if entry["id"] == primary), None))
         self.problems += problems
-        self.data = {"version": SETTINGS_VERSION, "enabled": True, "port": port,
+        self.data = {"version": SETTINGS_VERSION, "enabled": saved.get("enabled") is not False, "port": port,
                      "primary": primary, "sources": sources, "talkers": talkers,
                      "pythonw": str(saved.get("pythonw") or "")}
         self.save()
@@ -658,7 +658,7 @@ class Settings:
         return True
 
     def reload(self):
-        """Re-read settings.json, keeping whether speaking is on (it is on at every start)."""
+        """Re-read settings.json, keeping whether speaking is on."""
         speaking = self.data["enabled"]
         self.__init__()
         self.data["enabled"] = speaking

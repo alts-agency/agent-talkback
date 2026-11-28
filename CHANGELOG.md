@@ -1,6 +1,11 @@
 # Changelog
 What a user of Talkback would notice. Format follows Keep a Changelog; versions follow semver.
 
+## [0.4.2] - 2026-11-29
+
+### Changed
+- The speaking switch stays as you left it after a restart. It used to come back on.
+
 ## [0.4.1] - 2026-11-28
 
 ### Changed

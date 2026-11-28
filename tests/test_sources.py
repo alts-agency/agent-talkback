@@ -213,8 +213,12 @@ class SettingsUpgrade(SettingsFile):
         settings = self.settings({"version": 2, "port": 99999, "sources": talkback.SOURCES})
         self.assertEqual(settings["port"], 47800)
 
-    def test_speaking_always_starts_on(self):
+    def test_speaking_starts_as_it_was_left(self):
         settings = self.settings({"version": 2, "enabled": False, "sources": talkback.SOURCES})
+        self.assertFalse(settings["enabled"])
+        settings = self.settings({"version": 3, "enabled": False, "sources": talkback.SOURCES})
+        self.assertFalse(settings["enabled"])
+        settings = self.settings({"version": 3, "sources": talkback.SOURCES})
         self.assertTrue(settings["enabled"])
 
 
