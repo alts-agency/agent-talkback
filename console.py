@@ -358,8 +358,8 @@ def automatic_choice(settings, talker_id):
 
 
 def talker_rows(settings):
-    """Every talker heard, the last heard first: its folder, whether its custom voice is on, the voice that speaks
-    now as a choice and as words, and `lacking`, a chosen voice that is no longer there."""
+    """Every talker heard, the last heard first: its folder, whether it speaks, whether its custom voice is on, the
+    voice it has now as a choice and as words, and `lacking`, a chosen voice that is no longer there."""
     rows = []
     for talker_id, row in sorted(settings["talkers"].items(), key=lambda item: item[1]["last"], reverse=True):
         custom = talkback.custom_voice(settings, row)
@@ -371,6 +371,7 @@ def talker_rows(settings):
             entry = settings.source()
             voice_set = dict(talkback.active_set(entry), voice=choice["voice"])
         rows.append({"id": talker_id, "folder": row["folder"] or row["name"], "on": row["voice"] is not None,
+                     "speaks": row.get("speaks", True),
                      "choice": choice, "label": voice_line(entry, voice_set),
                      "lacking": row["voice"]["voice"] if row["voice"] and not custom else ""})
     return rows
@@ -1365,7 +1366,8 @@ class VoiceDialog(Dialog):
 
 
 class TalkersDialog(Dialog):
-    """One row per folder heard: a switch for a custom voice, and the tray's voice menu to choose it.
+    """One row per folder heard: a switch for whether it speaks, one for a custom voice, and the tray's voice menu
+    to choose it.
 
     A change redraws only its own row, so no row jumps.
     """
@@ -1373,7 +1375,7 @@ class TalkersDialog(Dialog):
     def __init__(self, app):
         super().__init__(app, "Voices by Agent", 700, 620)
         self.head("Voices by Agent", "Your agents' folders are listed after their first spoken replies. Toggle to turn "
-                                     "on custom voice for the folders.")
+                                     "on a custom voice for a folder. Switch Active off to silence one.")
         self.footer([("Done", self.destroy, "ghost")], note_label=True)
         holder = card(self, self.c)
         holder.pack(fill="both", expand=True, padx=22)
@@ -1404,21 +1406,34 @@ class TalkersDialog(Dialog):
         line = tk.Frame(holder, bg=self.c["card"], padx=18, pady=14)
         line.pack(fill="x")
         words = tk.Frame(line, bg=self.c["card"])
-        switch = Switch(line, self.c, row["on"], lambda on: self.toggle(talker_id, on))
-        switch.pack(side="right")
+        speaks = self._captioned_switch(line, "Active", row["speaks"],
+                                        lambda on: self.change(talker_id, speaks=on))
+        switch = self._captioned_switch(line, "Custom", row["on"], lambda on: self.toggle(talker_id, on))
         selector = tk.Menubutton(line, bg=self.c["card"], fg=self.c["text"], activebackground=self.c["hover"],
                                  activeforeground=self.c["text"], disabledforeground=self.c["muted"],
                                  font=font(10), relief="flat", bd=0, highlightthickness=1,
-                                 highlightbackground=self.c["line"], width=30, anchor="w", padx=10, pady=5)
-        selector.pack(side="right", padx=(0, 16))
+                                 highlightbackground=self.c["line"], width=28, anchor="w", padx=10, pady=5)
+        selector.pack(side="right", padx=(0, 4))
         words.pack(side="left")
-        tk.Label(words, text=row["folder"], bg=self.c["card"], fg=self.c["text"], font=font(11, "bold"),
-                 justify="left", wraplength=270).pack(anchor="w")
+        folder = tk.Label(words, text=row["folder"], bg=self.c["card"], fg=self.c["text"], font=font(11, "bold"),
+                          justify="left", wraplength=190)
+        folder.pack(anchor="w")
         warning = tk.Label(words, text="", bg=self.c["card"], fg=self.c["warn"], font=font(9), justify="left",
-                           wraplength=270)
+                           wraplength=190)
         chosen = tk.StringVar()
         selector.configure(menu=self._voice_cascade(selector, talker_id, chosen))
-        return {"switch": switch, "selector": selector, "chosen": chosen, "warning": warning}
+        return {"folder": folder, "speaks": speaks, "switch": switch, "selector": selector, "chosen": chosen,
+                "warning": warning}
+
+    def _captioned_switch(self, line, words, on, command):
+        """A switch with its name under it: a row has two, so neither can go unnamed."""
+        box = tk.Frame(line, bg=self.c["card"], width=88, height=44)
+        box.pack_propagate(False)                    # one width for both, so the switches line up down the rows
+        box.pack(side="right")
+        switch = Switch(box, self.c, on, command)
+        switch.pack()
+        tk.Label(box, text=words, bg=self.c["card"], fg=self.c["muted"], font=font(8)).pack()
+        return switch
 
     def _voice_cascade(self, selector, talker_id, chosen):
         """Provider > model > voice, from the same `voice_menu()` the tray's menu is built from."""
@@ -1433,18 +1448,22 @@ class TalkersDialog(Dialog):
                     choice = {"source": provider["id"], "set": voice_set["name"], "voice": voice}
                     voices.add_radiobutton(label=talkback.voice_name(voice), variable=chosen,
                                            value=json.dumps(choice, sort_keys=True),
-                                           command=lambda choice=choice: self.change(talker_id, choice))
+                                           command=lambda choice=choice: self.change(talker_id, voice=choice))
                 models.add_cascade(label=voice_set["name"], menu=voices)
             menu.add_cascade(label=provider["label"], menu=models)
         return menu
 
     def _show(self, row):
-        """Bring one row up to date: switched off, the selector is greyed and shows the automatic voice."""
+        """Bring one row up to date. The selector is greyed while the folder is off or its voice is automatic; a
+        folder that is off has its name greyed too."""
         line = self.lines[row["id"]]
+        line["speaks"].set(row["speaks"])
+        line["folder"].configure(fg=self.c["text" if row["speaks"] else "muted"])
         line["switch"].set(row["on"])
+        usable = row["on"] and row["speaks"]
         line["chosen"].set(json.dumps(row["choice"], sort_keys=True))
-        line["selector"].configure(text=row["label"] + "  \u25be", state="normal" if row["on"] else "disabled",
-                                   cursor="hand2" if row["on"] else "arrow")
+        line["selector"].configure(text=row["label"] + "  \u25be", state="normal" if usable else "disabled",
+                                   cursor="hand2" if usable else "arrow")
         if row["lacking"]:
             line["warning"].configure(text=f"{row['lacking']} is no longer available. Using the automatic voice.")
             line["warning"].pack(anchor="w", pady=(2, 0))
@@ -1453,10 +1472,10 @@ class TalkersDialog(Dialog):
 
     def toggle(self, talker_id, on):
         """On starts from the voice the folder has been speaking in; off hands it back to the automatic one."""
-        self.change(talker_id, automatic_choice(self.app.settings, talker_id) if on else None)
+        self.change(talker_id, voice=automatic_choice(self.app.settings, talker_id) if on else None)
 
-    def change(self, talker_id, choice):
-        if not self.app.settings.set_talker(talker_id, voice=choice):
+    def change(self, talker_id, **changes):
+        if not self.app.settings.set_talker(talker_id, **changes):
             self.render()
             return self.message("That folder is no longer listed.", bad=True)
         self.app.save_and_reload()

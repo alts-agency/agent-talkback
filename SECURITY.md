@@ -16,9 +16,10 @@ The latest release on `main`. Windows 10 and 11; other platforms are not support
   with a custom voice, they go to that voice's provider first. Each key goes only to its own provider.
 - `send.py` writes one file, `.talkback.json` (a random id and the folder's name), in the folder an agent runs in.
   `settings.json` keeps each agent's name and the last two parts of its folder path; `GET /status` does not return them.
+  `talkback.log` has an agent's name only in the line for a reply dropped because its folder is switched off.
 - The setup window gets Microsoft's voice list from Microsoft when you open the backup voice.
-- `send.py` reads Claude Code's job files in `%USERPROFILE%\.claude\jobs` and looks for a marker file in
-  `%USERPROFILE%\.cchelper`, so that helper sessions are not spoken.
+- So that helper sessions are not spoken, `send.py` reads the `TALKBACK_QUIET` environment variable and checks whether
+  a file named after the session id is in `%USERPROFILE%\.talkback\quiet`. It does not open that file.
 - Keys stay in your own files or environment. They are never in this repository, the log, the settings that
   `GET /status` returns, or an error message.
 

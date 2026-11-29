@@ -1,6 +1,27 @@
 # Changelog
 What a user of Talkback would notice. Format follows Keep a Changelog; versions follow semver.
 
+## [0.5.0] - 2026-11-29
+
+### Added
+- Switch an agent folder off: in **Voices by Agent**, each folder has an **Active** switch. While it is off, the
+  folder's replies are logged as not spoken and no voice provider is called. Its voice choice stays.
+- One way to keep a helper quiet, for any agent: start it with `TALKBACK_QUIET=1`, or create an empty file named after
+  its session id in `%USERPROFILE%\.talkback\quiet`.
+- The README has **Set up your agents** (tell your agent to set up Talkback, and it asks which agents should speak) and
+  **Choose which agents speak**.
+
+### Changed
+- An agent setting Talkback up now asks you which agents should speak, keeps their helpers quiet, puts the
+  `**In short:**` reply format in their instructions and tests the result.
+- The switch for a folder's own voice in **Voices by Agent** is now labelled **Custom**.
+- `talkback.log` names a folder in one case: the line for a reply dropped because that folder is switched off.
+
+### Removed
+- Talkback no longer finds Claude Code helpers by itself, and no longer reads Claude Code's job files or the
+  `%USERPROFILE%\.cchelper` markers. If you relied on this, your background sessions (`claude --bg`) and helpers are
+  spoken until you keep them quiet in one of the two new ways.
+
 ## [0.4.4] - 2026-11-29
 
 ### Added

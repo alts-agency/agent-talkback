@@ -236,7 +236,8 @@ def clean_talkers(raw, primary=None):
             talkers[talker["id"]] = {
                 "name": talker["name"], "folder": talker["folder"], "voice": clean_choice(_old_choice(row, primary)),
                 "first": str(row.get("first") or ""), "last": str(row.get("last") or ""),
-                **({"edited": True} if row.get("edited") else {})}
+                **({"edited": True} if row.get("edited") else {}),
+                **({"speaks": False} if row.get("speaks") is False else {})}   # absent is on
     dropped = len(raw) - len(talkers)
     return talkers, [f"talkers: {dropped} unusable rows dropped"] if dropped else []
 
@@ -677,7 +678,7 @@ class Settings:
         self.save()
 
     def set_talker(self, talker_id, **changes):
-        """The console's change to one talker (its `voice`); False when it is no longer listed."""
+        """The console's change to one talker (its `voice` or `speaks`); False when it is no longer listed."""
         self.reload()
         row = self.data["talkers"].get(talker_id)
         if row is None:
@@ -946,13 +947,16 @@ class Speaker(threading.Thread):
         if not self.settings["enabled"]:
             log(f"{source}: not spoken (speaking is off), {len(message)}-char reply")
             return
+        row = self.settings["talkers"].get(talker["id"]) if talker else None
+        if row and row.get("speaks") is False:     # before any words are picked or any provider is asked
+            log(f"{source}: not spoken ({row['name']} is off)")
+            return
         text, how = what_to_say(message)
         if len(text) < 10:
             log(f"{source}: nothing to say ({len(message)}-char reply)")
             return
         self.stop.clear()
         skipped = []
-        row = self.settings["talkers"].get(talker["id"]) if talker else None
         custom = None if voice else custom_voice(self.settings, row)
         order = speech_order(self.settings)
         if custom:                         # its own source first, then the usual order

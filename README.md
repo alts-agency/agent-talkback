@@ -7,8 +7,8 @@ finishes a turn. Talkback picks the part worth hearing, picks the voice, and spe
 when you are in a meeting. If you run several agents, each folder an agent works in can have its own voice.
 
 It works with any AI agent that can run a command or send an HTTP request when it finishes a turn: Claude Code, Codex,
-Cursor, Grok Build, Hermes Agent, your own scripts. An agent that reads this README can set it up for itself
-([For an agent setting this up](#for-an-agent-setting-this-up)). Your reply text goes only to your text-to-speech
+Cursor, Grok Build, Hermes Agent, your own scripts. An agent that reads this README can set it up for you
+([Set up your agents](#set-up-your-agents)). Your reply text goes only to your text-to-speech
 providers: the one you choose, and the ones it falls back to if that fails.
 
 The three providers it ships with that take a key have free voice models: HeyGen Voice on OpenRouter, Orpheus on Groq,
@@ -50,6 +50,74 @@ The last command opens the setup window:
 4. Close the window. Talkback stays in the tray. Its menu item **Open console** brings the window back.
 
 To start Talkback without the window, run `.venv\Scripts\pythonw talkback.py`.
+
+## Set up your agents
+
+After installing, tell your agent: "Set up Talkback." Give it the Talkback folder, or the link to this README,
+which an agent can read. It asks which of your agents should speak, connects those, keeps their helpers quiet and
+tests the result. To connect one by hand, see [Use with your agent](#use-with-your-agent).
+
+### For an agent setting this up
+
+If you are an AI agent asked to set up Talkback, install it as in [Install](#install) if `send.py` is not there yet.
+Then:
+
+1. Ask the user which agents should speak. List Claude Code, Codex, Cursor, Grok Build, Hermes Agent and any other
+   agent you find on the machine, and get a yes or no for each. Connect only the ones they say yes to. If one they say
+   no to already runs Talkback, remove Talkback's own hook from it and leave its other hooks.
+2. Add a hook for each yes, in that agent's config file, as its section under
+   [Use with your agent](#use-with-your-agent) shows. For another agent, find the hook it runs when a turn ends and
+   point it at `send.py` with the Python inside `.venv` and `--source <its name>`. If the hook passes JSON, check which
+   field holds the final reply; if it is not one of the names listed there, add `--field <path>`. An agent with no such
+   hook can run `send.py --text "<its reply>"` itself at the end of each turn.
+3. Keep its helpers quiet. Helpers, sub-agents and background sessions should not speak. Set this up as in
+   [Helpers](#helpers) and the agent's own section, and tell the user what you did and how to keep a new helper quiet.
+4. Add the reply format to its instructions file (`CLAUDE.md`, `AGENTS.md` or the like). Put the line from
+   [Choose what is spoken](#choose-what-is-spoken) first, as the way the agent answers.
+5. Test it. Tell the user first: they will hear it, and their voice provider counts it. Run
+   `send.py --source <name> --text "Talkback is connected."` and read the last line of `talkback.log`. Then let the
+   agent finish a real turn and check that a new line appears. Last, have it start one helper and check that the
+   helper adds no line. If it does, use the other way in [Helpers](#helpers).
+
+## Choose which agents speak
+
+| To choose by | Do this | What happens to a reply you left out |
+|---|---|---|
+| Agent family | Add Talkback's hook only to the agents that should speak ([Use with your agent](#use-with-your-agent)) | It never reaches Talkback |
+| Folder | In the setup window, open **Voices by Agent** and switch **Active** off | Talkback receives it and logs one line with the folder's name. No voice provider is called, so it uses no credits |
+| Helper | Use one of the two ways under [Helpers](#helpers) | `send.py` sends nothing |
+| Everything | Switch speaking off from [the tray icon](#the-tray-icon) | Talkback drops it. No voice provider is called |
+
+To let a whole agent family speak except in some folders, add its hook, then switch those folders off. A folder is
+listed after its first spoken reply, so a new one is heard until you switch it off. The switch goes by folder: two
+agents working in the same folder share it. A reply sent over [HTTP](#http-interface) without a `talker` has no folder
+to switch off.
+
+### Helpers
+
+A helper is a session that another agent or a tool starts. There are two ways to keep one quiet, the same for every
+agent:
+
+- A variable: start the helper with `TALKBACK_QUIET=1` in its environment. `send.py` then sends nothing,
+  `--text` included. This works when the agent passes its environment on to its hooks. In PowerShell, this affects
+  everything you start from that window afterwards:
+
+  ```powershell
+  $env:TALKBACK_QUIET = "1"
+  ```
+
+- A marker file: create an empty file named after the helper's session id, with no extension, before its first
+  turn ends. Delete it when you no longer need it.
+
+  ```powershell
+  New-Item -ItemType File -Force "$env:USERPROFILE\.talkback\quiet\<session id>"
+  ```
+
+  This works when the hook's JSON carries the id as `session_id`, `sessionId` or `session-id`, at the top level or
+  under `extra`. The id can use letters, digits, `.`, `_` and `-`, up to 128 characters.
+
+A sub-agent that runs inside its parent's session may share its environment and session id, so check which event it
+raises. Where an agent has a separate event for sub-agents, such as `SubagentStop`, do not add Talkback to it.
 
 ## Use with your agent
 
@@ -97,8 +165,10 @@ the reply on stdin as `last_assistant_message`.
 
 If the file already has a `hooks` section, add the `Stop` entry to it.
 
-A Claude Code background session (`claude --bg`), such as a helper that another agent started, is never spoken. A tool
-that starts helpers in a terminal can keep them quiet by creating `%USERPROFILE%\.cchelper\<session id>.json`.
+Helpers: Claude Code runs hooks with its own environment, so a session started with `TALKBACK_QUIET=1` is quiet. A
+finished sub-agent raises `SubagentStop`, a separate event: add Talkback to `Stop` only. A background session
+(`claude --bg`) is run by a separate process, so test it. If you hear it, use the [marker file](#helpers) with its
+session id.
 
 ### Codex
 
@@ -108,6 +178,10 @@ turn and passes the reply as a JSON argument. It allows one `notify` command, so
 ```toml
 notify = ['C:\tools\talkback\.venv\Scripts\python.exe', 'C:\tools\talkback\send.py', '--source', 'codex']
 ```
+
+Helpers: start them with [`TALKBACK_QUIET=1`](#helpers), then check that one stays quiet: this works when Codex
+passes its environment to the `notify` command. The marker file does not work with `notify`, which calls its id
+`thread-id`.
 
 ### Cursor
 
@@ -125,6 +199,10 @@ Cursor sends the finished reply on stdin as `text`.
 }
 ```
 
+Helpers: use [`TALKBACK_QUIET=1`](#helpers). A Cursor `sessionStart` hook can set it: its input has
+`is_background_agent`, and the variables it returns under `env` reach the session's later hooks
+([Cursor's hooks](https://cursor.com/docs/agent/hooks)).
+
 ### Grok Build
 
 Put a `Stop` hook in `%USERPROFILE%\.grok\hooks\talkback.json`. Grok sends the turn's event as JSON on stdin, and
@@ -139,6 +217,9 @@ Put a `Stop` hook in `%USERPROFILE%\.grok\hooks\talkback.json`. Grok sends the t
   }
 }
 ```
+
+Helpers: Grok's hook JSON has `sessionId`, so the [marker file](#helpers) works. Inside a sub-agent, Grok's stop
+gate is `SubagentStop`: add Talkback to `Stop` only.
 
 ### Hermes Agent
 
@@ -157,9 +238,12 @@ hooks:
 The first time `hermes chat` sees a new hook it asks you to approve it. The gateway never asks, so if you only run
 the gateway, start it once with `--accept-hooks`.
 
+Helpers: the hook's JSON has `session_id`, so the [marker file](#helpers) works. When you test, include a delegated
+task.
+
 ### Any other agent or script
 
-Run `send.py` with the text:
+Keep its helpers quiet in one of [the same two ways](#helpers). Run `send.py` with the text:
 
 ```bat
 C:\tools\talkback\.venv\Scripts\python.exe C:\tools\talkback\send.py --source myagent --text "Build finished, all tests pass."
@@ -172,29 +256,18 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:47800/say -ContentType appl
   -Body '{"text": "Build finished, all tests pass.", "source": "ci"}'
 ```
 
-### For an agent setting this up
-
-If you are an AI agent asked to connect yourself to Talkback:
-
-1. Install it as in [Install](#install) if `send.py` is not there yet.
-2. Find the hook your harness runs when a turn ends (Stop, notify, afterAgentResponse, post_llm_call or the like) and
-   point it at `send.py` with the Python inside `.venv`, and `--source <your name>`.
-3. If the hook passes JSON, check which field holds your final reply. If it is not one of the names above, add
-   `--field <path>`. If your harness has no hook, run `send.py --text "<your reply>"` yourself at the end of each turn.
-4. Test it: `send.py --source <your name> --text "Talkback is connected."`, then read the last line of `talkback.log`.
-5. Add the line from [Choose what is spoken](#choose-what-is-spoken) to your instructions file, so you are heard in short.
-
 ### Choose what is spoken
 
-Talkback speaks from a `**In short:**` paragraph to the end of the `**From you:**` paragraph after it. A reply
-without that header is spoken whole when it is short and plain. Otherwise Talkback speaks its first sentence or two.
-Replies are spoken one at a time.
-
-To get the short version every time, add one line to your agent's instructions file (`AGENTS.md`, `CLAUDE.md` or
-similar):
+Talkback asks agents to answer in one format: a short `**In short:**` paragraph first, then a `**From you:**`
+paragraph when they need something from you. You hear what happened and what you have to do. Put this line first in
+your agent's instructions file (`AGENTS.md`, `CLAUDE.md` or similar):
 
 > Start every reply with a one-paragraph `**In short:**` summary. Add a `**From you:**` paragraph when you need
 > something from me.
+
+Talkback speaks from the `**In short:**` paragraph to the end of the `**From you:**` paragraph after it. A reply
+without that header is spoken whole when it is short and plain. Otherwise Talkback speaks its first sentence or two.
+Replies are spoken one at a time.
 
 ### What each agent sends
 
@@ -219,10 +292,12 @@ The first time `send.py` sends from a folder, it writes `.talkback.json` there:
 Open **Voices by Agent** in the setup window and click **Change** to see your folders. A folder appears after its first
 spoken reply, shown by the last two parts of its path, with the most recent first.
 
-- With its switch off, a folder gets an automatic voice. Talkback picks it from the `voices` list of the primary
-  provider's voice set in use, based on the id, so it stays the same. It differs from your primary voice when the list
-  has another voice. Two folders can get the same one, and changing the list changes the picks.
-- With the switch on, you choose any provider, model and voice from the menu, your primary voice included. The menu
+- With its **Active** switch off, a folder is silent ([Choose which agents speak](#choose-which-agents-speak)). Its
+  voice choice stays. Switch **Active** on to hear it again.
+- With its **Custom** switch off, a folder gets an automatic voice. Talkback picks it from the `voices` list of
+  the primary provider's voice set in use, based on the id, so it stays the same. It differs from your primary voice
+  when the list has another voice. Two folders can get the same one, and changing the list changes the picks.
+- With **Custom** on, you choose any provider, model and voice from the menu, your primary voice included. The menu
   plays no sample. The choice stays when you change the primary voice. Replies go to that provider first. If it fails,
   the usual order follows. If you remove the provider, model or voice, the folder goes back to the automatic voice and
   the window says so. Switching off forgets the choice.
@@ -314,7 +389,8 @@ key. Its `sets` are voice sets: one model each, with the voice in use and the vo
   `talkback.py` to use more. Anything past the limit is ignored with one line in the log. The
   shipped sources take 4 of the 6.
 - `settings.json` is at version 4. It also holds `enabled`, `port`, `primary` (the id of the source that speaks
-  first), `talkers` (your agent folders: name, the last two parts of the path, chosen voice, first and last time heard)
+  first), `talkers` (your agent folders: name, the last two parts of the path, chosen voice, `"speaks": false` for one
+  you switched off, first and last time heard)
   and `pythonw` (the Python that `send.py` starts Talkback with). Files from older versions are upgraded on start and
   keep their voices and key files. A file saved before Gemini shipped gets the Gemini source once, if it has fewer than
   6 sources and no Gemini of its own. If you remove it, it stays removed.
@@ -352,8 +428,7 @@ The program file is still called `talkback.py`, so hooks set up for earlier vers
 
 The server listens on `127.0.0.1` only. It refuses a foreign `Host` or `Origin`, accepts only `application/json`, caps
 a request at 100 KB and the queue at 24 replies, and never returns a key or its path. `send.py` writes
-`.talkback.json` in agent folders and reads Claude Code's job files to find background sessions. See
-[SECURITY.md](SECURITY.md) for the trust model and how to report a problem.
+`.talkback.json` in agent folders. See [SECURITY.md](SECURITY.md) for the trust model and how to report a problem.
 
 ## Credits
 

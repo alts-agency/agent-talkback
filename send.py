@@ -165,25 +165,19 @@ def reply_text(raw, field=None):
     return ""
 
 
-def is_helper(raw, jobs=Path.home() / ".claude" / "jobs", terminal=Path.home() / ".cchelper"):
-    """True for a Claude Code session an agent started as its helper: it never speaks.
-
-    Claude Code keeps `jobs/<id>/state.json` for each background session (`claude --bg`), with its session id in it.
-    A helper started in a terminal has no job folder, so the tool that starts it marks it with
-    `~/.cchelper/<session id>.json`.
+def is_quiet(raw=None):
+    """True for a session that must not speak, such as another agent's helper. One format for every agent:
+    TALKBACK_QUIET=1 in the environment, or a file `~/.talkback/quiet/<session id>`, the id being the hook JSON's.
     """
-    session = _hook(raw).get("session_id")
-    if not session:
-        return False
-    if re.fullmatch(r"[0-9A-Za-z-]{8,64}", str(session)) and (terminal / f"{session}.json").exists():
+    if os.environ.get("TALKBACK_QUIET") == "1":
         return True
-    for state in jobs.glob("*/state.json"):
-        try:
-            job = json.loads(state.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if session in (job.get("sessionId"), job.get("resumeSessionId")):
-            return True
+    data = _hook(raw)
+    for scope in (data, data.get("extra") if isinstance(data.get("extra"), dict) else {}):
+        for key, session in scope.items():
+            # the id becomes a file name: nothing that could be a path
+            if _plain(key) == "sessionid" and re.fullmatch(r"(?!\.+$)[0-9A-Za-z._-]{1,128}", str(session)):
+                if (Path.home() / ".talkback" / "quiet" / str(session)).is_file():
+                    return True
     return False
 
 
@@ -197,10 +191,8 @@ def main():
     text, raw = a.text, None
     if text is None:
         raw = a.payload or sys.stdin.buffer.read().decode("utf-8")
-        if is_helper(raw):
-            return
         text = reply_text(raw, a.field)
-    if text:
+    if text and not is_quiet(raw):
         deliver(text, a.source, talker=talker_for(agent_folder(raw)))
 
 

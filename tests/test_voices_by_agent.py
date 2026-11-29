@@ -237,6 +237,34 @@ class Spoken(SettingsFile):
         self.speak(talker())
         self.assertNotIn(A, talkback.Settings()["talkers"])
 
+    def test_a_talker_switched_off_reaches_no_provider_and_no_words_are_picked(self):
+        self.config.set_talker(B, speaks=False)
+        with mock.patch.object(talkback, "what_to_say") as picked, mock.patch.object(talkback, "log") as log,                 mock.patch.object(talkback, "key_for") as key:
+            self.assertEqual(self.speak(talker(B, name="renamed-in-the-file")), [])
+        picked.assert_not_called()
+        key.assert_not_called()
+        log.assert_called_once_with("test: not spoken (shop is off)")      # the name settings.json keeps
+        saved = talkback.Settings()["talkers"][B]                           # as the next start reads it
+        self.assertEqual((saved["speaks"], saved["voice"], saved["last"]),
+                         (False, choice("groq", "Orpheus", "troy"), "2026-11-27 01:00:00"))
+
+    def test_the_running_program_hears_the_switch_on_reload_and_on_again_keeps_the_voice(self):
+        running = talkback.Speaker(self.config)
+        talkback.Settings().set_talker(B, speaks=False)                     # the console, another process
+        self.config.reload()                                                # what POST /reload does
+        with mock.patch.object(talkback, "what_to_say") as picked:
+            running.speak(self.REPLY, "test", talker=talker(B))
+        picked.assert_not_called()
+        talkback.Settings().set_talker(B, speaks=True)
+        self.config.reload()
+        self.assertEqual(self.speak(talker(B)), [("two.test", "canopy/y", "troy")])
+        self.assertNotIn("speaks", talkback.Settings()["talkers"][B])
+
+    def test_one_folder_off_leaves_the_others_speaking(self):
+        self.config.set_talker(B, speaks=False)
+        self.assertEqual(len(self.speak(talker(A))), 1)
+        self.assertEqual(len(self.speak(None)), 1)
+
     def test_the_queue_hands_the_talker_to_the_speaker(self):
         speaker = talkback.Speaker(self.config)
         speaker.items.put({"text": self.REPLY, "source": "test", "talker": talker()})
@@ -264,6 +292,13 @@ class ConsoleRows(SettingsFile):
         only = console.talker_rows(self.config({A: row(voice=choice(voice="autumn"))}))[0]
         self.assertEqual((only["on"], only["label"], only["lacking"]),
                          (True, "bram (HeyGen | OpenRouter)", "autumn"))
+
+    def test_a_row_says_whether_its_folder_speaks_and_keeps_its_voice_when_it_does_not(self):
+        rows = console.talker_rows(self.config({
+            A: row(last="2026-11-27 01:00:00"),
+            B: row(speaks=False, voice=choice("groq", "Orpheus", "troy"), last="2026-11-27 03:00:00")}))
+        self.assertEqual([(r["id"], r["speaks"], r["on"], r["choice"]["voice"]) for r in rows],
+                         [(B, False, True, "troy"), (A, True, False, "bram")])
 
     def test_a_talker_with_no_folder_shows_its_name(self):
         self.assertEqual(console.talker_rows(self.config({A: row(folder="")}))[0]["folder"], "shop")

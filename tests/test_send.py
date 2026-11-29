@@ -140,35 +140,59 @@ class StartedWith(unittest.TestCase):
             self.assertIn(r"C:\Kernel\pythonw.exe", self.command(settings), settings)
 
 
-class Helpers(unittest.TestCase):
-    """A background Claude Code session is a helper of another agent: its Stop hook says nothing."""
+class Quiet(unittest.TestCase):
+    """A helper of another agent says nothing, whatever agent it is: TALKBACK_QUIET=1 or a marker named after its
+    session."""
 
-    def test_a_background_session_is_a_helper(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as jobs:
-            job = Path(jobs) / "2ee1ba4b"
-            job.mkdir()
-            (job / "state.json").write_text(json.dumps({"sessionId": "2ee1ba4b-x", "resumeSessionId": "9abc-y"}))
-            for session, helper in (("2ee1ba4b-x", True), ("9abc-y", True), ("someone-typing", False)):
-                payload = json.dumps({"session_id": session, "last_assistant_message": "Done."})
-                self.assertEqual(send.is_helper(payload, Path(jobs)), helper)
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = Path(folder.name)
+        (self.home / ".talkback" / "quiet").mkdir(parents=True)
 
-    def test_a_marked_terminal_session_is_a_helper(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as jobs, tempfile.TemporaryDirectory() as terminal:
-            (Path(terminal) / "0f8e1c2a-1111-4222-8333-444455556666.json").write_text("{}")
-            for session, helper in (("0f8e1c2a-1111-4222-8333-444455556666", True), ("someone-typing", False),
-                                    ("../0f8e1c2a-1111-4222-8333-444455556666", False)):
-                payload = json.dumps({"session_id": session, "last_assistant_message": "Done."})
-                self.assertEqual(send.is_helper(payload, Path(jobs), Path(terminal)), helper)
+    def mark(self, session):
+        (self.home / ".talkback" / "quiet" / session).write_text("")
 
-    def test_a_helper_sends_nothing(self):
-        payload = json.dumps({"session_id": "s", "last_assistant_message": "Done."})
-        stream = mock.Mock(buffer=io.BytesIO(payload.encode("utf-8")))
-        with mock.patch.object(sys, "argv", ["send.py", "--source", "claude"]), mock.patch.object(sys, "stdin", stream), \
-                mock.patch.object(send, "is_helper", return_value=True), mock.patch.object(send, "deliver") as deliver:
+    def sends(self, argv, stdin="", env=None):
+        stream = mock.Mock(buffer=io.BytesIO(stdin.encode("utf-8")))
+        with mock.patch.object(sys, "argv", ["send.py", *argv]), mock.patch.object(sys, "stdin", stream),                 mock.patch.dict(os.environ, env or {}), mock.patch.object(send.Path, "home", return_value=self.home),                 mock.patch.object(send, "talker_for", return_value=None) as talker_for,                 mock.patch.object(send, "deliver") as deliver:
+            if not env:
+                os.environ.pop("TALKBACK_QUIET", None)
             send.main()
-        deliver.assert_not_called()
+        self.assertEqual(talker_for.called, deliver.called)          # a quiet helper writes no .talkback.json
+        return deliver.called
+
+    def test_the_variable_quiets_a_hook_a_payload_argument_and_text_by_hand(self):
+        payload = json.dumps({"last_assistant_message": "Done."})
+        for argv, stdin in (([], payload), ([payload], ""), (["--text", "Done."], "")):
+            self.assertFalse(self.sends(argv, stdin, {"TALKBACK_QUIET": "1"}), argv)
+
+    def test_only_1_is_quiet(self):
+        for value in ("0", ""):
+            self.assertTrue(self.sends(["--text", "Done."], env={"TALKBACK_QUIET": value}), value)
+
+    def test_a_marked_session_is_quiet_in_any_spelling_of_its_id(self):
+        self.mark("0f8e1c2a-1111-4222-8333-444455556666")
+        for name in ("session_id", "sessionId", "session-id"):
+            payload = json.dumps({name: "0f8e1c2a-1111-4222-8333-444455556666", "last_assistant_message": "Done."})
+            self.assertFalse(self.sends([], payload), name)
+            self.assertFalse(self.sends([payload]), name)
+
+    def test_a_marked_session_with_a_short_id_or_one_under_extra_is_quiet(self):
+        self.mark("s1")
+        for payload in ({"session_id": "s1", "text": "Done."}, {"extra": {"session_id": "s1"}, "text": "Done."}):
+            self.assertFalse(self.sends([], json.dumps(payload)), payload)
+
+    def test_another_session_speaks(self):
+        self.mark("s1")
+        self.assertTrue(self.sends([], json.dumps({"session_id": "s2", "text": "Done."})))
+        self.assertTrue(self.sends([], json.dumps({"text": "Done."})))
+        self.assertTrue(self.sends([], "Done."))
+
+    def test_an_id_that_is_a_path_names_no_marker(self):
+        (self.home / ".talkback" / "outside").write_text("")
+        for session in ("../outside", "..", ".", r"C:\Windows","a\x00b", ""):
+            self.assertTrue(self.sends([], json.dumps({"session_id": session, "text": "Done."})), repr(session))
 
 
 if __name__ == "__main__":
@@ -187,7 +211,7 @@ class AnyAgent(unittest.TestCase):
     def test_plain_text_on_stdin_is_the_reply(self):
         self.assertEqual(send.reply_text("Build finished.\n"), "Build finished.")
         self.assertEqual(send.agent_folder("Build finished."), os.getcwd())
-        self.assertFalse(send.is_helper("Build finished."))
+        self.assertFalse(send.is_quiet("Build finished."))
 
     def test_a_named_field_wins(self):
         raw = '{"message": "status", "result": {"final": "The real reply."}}'

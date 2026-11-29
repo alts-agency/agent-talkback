@@ -59,8 +59,11 @@ skips the redraw when nothing changed, because redrawing the table was the white
 
 **Voices by Agent** is the first row of the bottom card, above **Talkback Voice** (`_card_row()`, with a **Change**
 button); it opens `TalkersDialog`: one row per talker from `talker_rows()`, the last heard first, showing the folder
-hint (the name only when there is none), a `Menubutton` and a `Switch`. Off, the button is disabled and names the
-automatic voice. On starts from that voice (`automatic_choice()`). The menu is built from `talkback.voice_menu()`, the
+hint (the name only when there is none), a `Menubutton` and two switches, each named under it
+(`_captioned_switch()`): **Custom** and, at the right edge, **Active**. Active off writes `speaks: false`, greys
+the folder and the button, and leaves the custom voice as it is; what Talkback then does is under "What is spoken" in
+`ARCHITECTURE.md`. With Custom off, the button is disabled and names the automatic voice. On starts from that
+voice (`automatic_choice()`). The menu is built from `talkback.voice_menu()`, the
 data behind the tray's menu, as provider, model, voice, with a tick on the voice in use (the voice level only). It takes
 the palette's colours: `follow_system_theme()` does nothing for a Tk menu. Windows draws its frame and the submenu
 arrows, which stay light and faint in dark mode. A chosen voice that is gone shows a warning line. Changes go through `Settings.set_talker()` and `save_and_reload()`; only that row is
