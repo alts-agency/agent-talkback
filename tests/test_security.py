@@ -231,7 +231,7 @@ class F3KeyFollowsARedirect(LocalServers):
         self.seen = []                                         # what the other host was sent
 
         def other(handler):
-            self.seen.append(handler.headers.get("Authorization"))
+            self.seen.append(handler.headers.get("Authorization") or handler.headers.get("x-goog-api-key"))
             handler.send_response(404)
             handler.end_headers()
 
@@ -254,6 +254,12 @@ class F3KeyFollowsARedirect(LocalServers):
         with tempfile.TemporaryDirectory() as folder, contextlib.suppress(OSError):
             talkback.openai_to_file(REPLY, entry, "made-up-key", str(Path(folder) / "a.wav"))
         self.assertNotIn("Bearer made-up-key", self.seen)
+
+    def test_f3_a_redirected_gemini_request_keeps_the_key_at_its_provider(self):
+        entry = {"engine": "gemini", "base_url": self.base, "model": "m", "voice": "v"}
+        with tempfile.TemporaryDirectory() as folder, contextlib.suppress(OSError):
+            talkback.openai_to_file(REPLY, entry, "made-up-key", str(Path(folder) / "a.wav"))
+        self.assertEqual(self.seen, [])
 
     def test_f3_no_kind_of_redirect_is_followed(self):
         for self.code in (301, 302, 303, 307, 308):
@@ -315,6 +321,16 @@ class F4ReplyTextInTheLog(Speaking):
         self.assertIn("did not speak (Cartesia has no voice named 'Nobody'; use a voice id)", self.logged())
         log = self.failing_with("A reply with a canary-word in it.", ValueError)
         self.assertNotIn("canary-word", log)
+
+    def test_f4_a_gemini_answer_with_no_audio_logs_neither_key_nor_text(self):
+        speaker = self.speaker()
+        self.source(speaker, "openrouter").update(engine="gemini", base_url="http://127.0.0.1:9")
+        answer = b'{"steps": [{"type": "model_output", "content": [{"type": "text", "text": "canary-word"}]}]}'
+        with mock.patch("urllib.request.OpenerDirector.open", lambda *a, **k: Answer(answer)):
+            speaker.speak("A reply with a canary-word in it.", "test", only="openrouter")
+        self.assertIn("did not speak (Gemini answered with no audio)", self.logged())
+        self.assertNotIn("canary-word", self.logged())
+        self.assertNotIn("made-up-key", self.logged())
 
     def test_f4_a_part_of_the_text_in_an_error_stays_out_of_the_log(self):
         """A long reply is sent in pieces; an error that quotes one piece does not hold the whole text."""

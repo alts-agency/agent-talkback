@@ -9,8 +9,14 @@ when you are in a meeting. If you run several agents, each folder an agent works
 It works with Claude Code, Codex, Hermes Agent and any script that can run a command or send an HTTP request. Your
 reply text goes only to your text-to-speech providers: the one you choose, and the ones it falls back to if that fails.
 
-Both providers it ships with have free voice models: HeyGen Voice on OpenRouter and Orpheus on Groq. One key from
-either is enough. With no key at all, Microsoft Edge's voice speaks for free.
+The three providers it ships with that take a key have free voice models: HeyGen Voice on OpenRouter, Orpheus on Groq,
+and Gemini's two TTS models (Flash and Flash-Lite) on Google AI Studio's free tier. **On the free tier, Google may use the text to improve
+its products** (Google's [pricing page](https://ai.google.dev/gemini-api/docs/pricing), row "Used to improve our
+products": Yes). OpenRouter caps its free models at 50 requests a day, or 1,000 once your account has bought at least
+$10 of credits ([OpenRouter pricing](https://openrouter.ai/pricing)). Making more API keys does not raise
+[its limits](https://openrouter.ai/docs/api-reference/limits).
+
+One key from any of the three is enough. With no key at all, Microsoft Edge's voice speaks for free.
 
 ## Install
 
@@ -33,9 +39,10 @@ again. Your settings and keys stay as they are.
 
 The last command opens the setup window:
 
-1. In the provider table, click **Edit** on OpenRouter (or Groq) and paste your key from
-   [openrouter.ai](https://openrouter.ai/keys) (or [console.groq.com](https://console.groq.com/keys)). The key is
-   saved in `secrets\`, never in `settings.json`. Skip this step to use only the free Microsoft voice.
+1. In the provider table, click **Edit** on OpenRouter, Groq or Gemini and paste your key from
+   [openrouter.ai](https://openrouter.ai/keys), [console.groq.com](https://console.groq.com/keys) or
+   [Google AI Studio](https://aistudio.google.com/apikey). The key is saved in `secrets\`, never in `settings.json`.
+   For Groq or Gemini, then click **Set as primary** on its row. Skip this step to use only the free Microsoft voice.
 2. Under **Primary voice**, click **Change** and press **Test** on a few voices. Click a voice to use it.
 3. Turn on **Start with Windows** if you want Talkback running after every login.
 4. Close the window. Talkback stays in the tray. Its menu item **Open console** brings the window back.
@@ -219,8 +226,8 @@ The window has a fixed size. Accent colours were checked for contrast in light a
 
 ## Keys
 
-Keys live in `secrets\`, one file per provider, named after it (`openrouter.local`, `groq.local`). The folder is in
-`.gitignore`, so no key is in this repository. Keys never go into `settings.json`, the log or the status page.
+Keys live in `secrets\`, one file per provider, named after it (`openrouter.local`, `groq.local`,
+`gemini.local`). The folder is in `.gitignore`, so no key is in this repository. Keys never go into `settings.json`, the log or the status page.
 Talkback reads the key file at every reply, so a new key works without a restart. To keep a key in an environment
 variable instead, set the provider's `key` to `env:NAME`.
 
@@ -239,7 +246,7 @@ key. Its `sets` are voice sets: one model each, with the voice in use and the vo
 - The primary voice speaks first. If it has no key or fails, the free Microsoft voice speaks, then the other
   providers in the order they appear in `settings.json`. The setup window lists them alphabetically and only changes
   which one is primary. A new install tries `OpenRouter > HeyGen`, then `Free (for Windows) > Microsoft Edge`, then
-  `Groq > Orpheus`.
+  `Groq > Orpheus`, then `Gemini > Flash`.
 - `set` is the voice set in use. One source can hold several sets with different models, so one OpenRouter key can
   speak HeyGen and another model, and the tray switches between them.
 - `request_limit` belongs to a voice set. It is the most characters that model takes in one request. Longer text is
@@ -249,16 +256,20 @@ key. Its `sets` are voice sets: one model each, with the voice in use and the vo
 - `key` points to the key: `file:secrets/openrouter.local` (what the setup window writes) or
   `env:OPENROUTER_API_KEY`. A relative path is read from the Talkback folder.
 - `engine` is `openai` for any OpenAI-compatible `/audio/speech` endpoint (OpenRouter, Groq or your own), `cartesia`
-  for Cartesia's own `/tts/bytes` endpoint, or `microsoft` for edge-tts. For `cartesia`, `base_url` is
+  for Cartesia's own `/tts/bytes` endpoint, `gemini` for Google's own `/interactions` endpoint (`base_url` is
+  `https://generativelanguage.googleapis.com/v1beta`; the models are `gemini-3.8-flash-tts` and
+  `gemini-3.8-flash-lite-tts`), or `microsoft` for edge-tts. For `cartesia`, `base_url` is
   `https://api.cartesia.ai` and a voice is an id or a name, which Talkback looks up once. **+ Add provider** creates
   `openai` providers, so add Cartesia by editing `settings.json`.
 - A source without a key is skipped. The setup window shows its key as `Not set` and the tray says `(no key)`.
-- Talkback reads at most 5 sources and 8 voice sets per source. Raise `MAX_SOURCES` and `MAX_SETS` at the top of
-  `talkback.py` to use more. Anything past the limit is ignored with one line in the log.
-- `settings.json` is at version 3. It also holds `enabled`, `port`, `primary` (the id of the source that speaks
+- Talkback reads at most 6 sources and 8 voice sets per source. Raise `MAX_SOURCES` and `MAX_SETS` at the top of
+  `talkback.py` to use more. Anything past the limit is ignored with one line in the log. The
+  shipped sources take 4 of the 6.
+- `settings.json` is at version 4. It also holds `enabled`, `port`, `primary` (the id of the source that speaks
   first), `talkers` (your agent folders: name, the last two parts of the path, chosen voice, first and last time heard)
   and `pythonw` (the Python that `send.py` starts Talkback with). Files from older versions are upgraded on start and
-  keep their voices and key files.
+  keep their voices and key files. A file saved before Gemini shipped gets the Gemini source once, if it has fewer than
+  6 sources and no Gemini of its own. If you remove it, it stays removed.
 
 ## HTTP interface
 

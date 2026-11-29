@@ -30,7 +30,7 @@ def two_providers(folder, **groq):
              "key": f"file:{key}", "set": "HeyGen", "sets": [HEYGEN]}
     second = dict({"id": "groq", "label": "Groq", "engine": "openai", "base_url": "https://two.test/v1",
                    "key": f"file:{key}", "set": "Orpheus", "sets": [ORPHEUS]}, **groq)
-    return [first, second, talkback.SOURCES[2]]
+    return [first, second, talkback.SOURCES[-1]]
 
 
 def talker(talker_id=A, name="shop", folder="work/shop"):

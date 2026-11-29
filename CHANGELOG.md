@@ -1,6 +1,17 @@
 # Changelog
 What a user of Talkback would notice. Format follows Keep a Changelog; versions follow semver.
 
+## [0.4.3] - 2026-11-29
+
+### Added
+- Gemini is a provider, with the Flash and Flash-Lite speech models and 30 voices each. Paste a key from Google AI
+  Studio in the setup window, then click **Set as primary** to hear it first. On Google's free tier, Google may use the
+  text to improve its products. Your `settings.json` gets Gemini once, if it has fewer than 6 providers and no Gemini
+  of its own.
+
+### Changed
+- Talkback reads up to 6 providers. It used to read 5.
+
 ## [0.4.2] - 2026-11-29
 
 ### Changed

@@ -29,7 +29,7 @@ The point of the design is that people add their own without editing ours.
 - A **new endpoint family** is code: one request function and one entry in `ENGINES`, about 20 lines. Anything
   OpenAI-compatible needs none, because `engine: "openai"` already covers it.
 - Adding a source or an engine never changes the tray, the HTTP API or the spoken-words rules.
-- A shipped build carries at most 5 sources (`MAX_SOURCES`) and 8 voice sets in each (`MAX_SETS`), a guard against a
+- A shipped build carries at most 6 sources (`MAX_SOURCES`) and 8 voice sets in each (`MAX_SETS`), a guard against a
   script adding rows by mistake.
 - **Keys live in `secrets/`**, one file per source named after its id. `console.py` is where a person puts one; the
   folder is gitignored. A key never appears in settings, a doc, a log line, an error message or a reply, and no code
@@ -39,7 +39,7 @@ The point of the design is that people add their own without editing ours.
   two palettes (`LIGHT`, `DARK`) so it still opens before `pip install`; a theming package is a dependency the first
   run cannot have. Colours come from the palette, never from a literal in a widget call.
 - The code never calls a source free or paid: that lives in the README, where it can be corrected when a provider
-  changes its terms. Microsoft is the only one the README calls free, because it needs no key.
+  changes its terms. In code and the setup window, Microsoft is the only one called free, because it needs no key.
 
 ## Data formats
 - Settings keys are `lower_snake` with one meaning each. A new key needs a default, a line in the README, and

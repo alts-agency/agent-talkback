@@ -288,7 +288,7 @@ class ConsoleWords(FolderSettings):
     def test_the_provider_table_is_alphabetical_and_leaves_microsoft_out(self):
         self.settings()
         rows = console.provider_rows(talkback.Settings())
-        self.assertEqual([entry["label"] for entry in rows], ["Groq", "OpenRouter"])
+        self.assertEqual([entry["label"] for entry in rows], ["Gemini", "Groq", "OpenRouter"])
 
     def test_a_new_provider_gets_a_clean_never_used_id(self):
         self.assertEqual(console.new_id("My Provider", set()), "my-provider")

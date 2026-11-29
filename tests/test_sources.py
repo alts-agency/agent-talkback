@@ -4,6 +4,7 @@
 
 No test makes a sound or touches the network.
 """
+import base64
 import io
 import json
 import os
@@ -57,11 +58,23 @@ def source(**parts):
 
 
 class SourceList(unittest.TestCase):
-    def test_the_shipped_order_is_openrouter_groq_microsoft(self):
+    def test_the_shipped_order_is_openrouter_groq_gemini_microsoft(self):
         sources, problems = talkback.clean_sources(talkback.SOURCES)
-        self.assertEqual([source["id"] for source in sources], ["openrouter", "groq", "microsoft"])
-        self.assertEqual([source["label"] for source in sources], ["OpenRouter", "Groq", "Free (for Windows)"])
+        self.assertEqual([source["id"] for source in sources], ["openrouter", "groq", "gemini", "microsoft"])
+        self.assertEqual([source["label"] for source in sources],
+                         ["OpenRouter", "Groq", "Gemini", "Free (for Windows)"])
         self.assertEqual(problems, [])
+
+    def test_gemini_ships_two_sets_of_thirty_voices_and_is_not_the_primary(self):
+        gemini = next(source for source in talkback.clean_sources(talkback.SOURCES)[0] if source["id"] == "gemini")
+        self.assertEqual((gemini["engine"], gemini["key"], gemini["base_url"]),
+                         ("gemini", "file:secrets/gemini.local", "https://generativelanguage.googleapis.com/v1beta"))
+        self.assertEqual([(item["name"], item["model"], item["voice"]) for item in gemini["sets"]],
+                         [("Flash", "gemini-3.8-flash-tts", "Kore"),
+                          ("Flash-Lite", "gemini-3.8-flash-lite-tts", "Kore")])
+        for item in gemini["sets"]:
+            self.assertEqual(len(set(item["voices"])), 30)
+        self.assertEqual(talkback.DEFAULTS["primary"], "openrouter")
 
     def test_an_older_label_is_renamed_on_load(self):
         sources, _ = talkback.clean_sources([{"id": "microsoft", "label": "Default (Free)",
@@ -70,18 +83,18 @@ class SourceList(unittest.TestCase):
 
     def test_the_shipped_three_layers_are_provider_set_voice(self):
         sources, _ = talkback.clean_sources(talkback.SOURCES)
-        self.assertEqual([source["set"] for source in sources], ["HeyGen", "Orpheus", "Microsoft Edge"])
+        self.assertEqual([source["set"] for source in sources], ["HeyGen", "Orpheus", "Flash", "Microsoft Edge"])
         self.assertEqual([talkback.active_set(source)["voice"] for source in sources],
-                         ["bram", "autumn", "en-US-GuyNeural"])
+                         ["bram", "autumn", "Kore", "en-US-GuyNeural"])
         self.assertEqual(talkback.active_set(sources[1])["model"], "canopylabs/orpheus-v1-english")
 
-    def test_the_public_cap_is_five(self):
-        self.assertEqual(talkback.MAX_SOURCES, 5)
+    def test_the_public_cap_is_six(self):
+        self.assertEqual(talkback.MAX_SOURCES, 6)
 
-    def test_the_cap_keeps_the_first_five_and_says_how_to_raise_it(self):
+    def test_the_cap_keeps_the_first_six_and_says_how_to_raise_it(self):
         many = [{"id": f"s{n}", "engine": "microsoft", "sets": [EDGE]} for n in range(8)]
         sources, problems = talkback.clean_sources(many)
-        self.assertEqual([source["id"] for source in sources], ["s0", "s1", "s2", "s3", "s4"])
+        self.assertEqual([source["id"] for source in sources], ["s0", "s1", "s2", "s3", "s4", "s5"])
         self.assertTrue(any("MAX_SOURCES" in problem for problem in problems))
 
     def test_bad_entries_are_dropped_with_a_reason(self):
@@ -207,7 +220,7 @@ class SettingsUpgrade(SettingsFile):
         talkback.SETTINGS.write_text("{not json", encoding="utf-8")
         settings = talkback.Settings()
         self.assertTrue(settings.problems)
-        self.assertEqual([s["id"] for s in settings["sources"]], ["openrouter", "groq", "microsoft"])
+        self.assertEqual([s["id"] for s in settings["sources"]], ["openrouter", "groq", "gemini", "microsoft"])
 
     def test_an_unusable_port_falls_back(self):
         settings = self.settings({"version": 2, "port": 99999, "sources": talkback.SOURCES})
@@ -235,12 +248,12 @@ class WhichSourceSpeaks(SettingsFile):
     def test_the_rest_keep_list_order_behind_the_picked_source(self):
         settings = self.settings()
         settings.pick_voice("microsoft", "Microsoft Edge", "en-US-AriaNeural")
-        self.assertEqual([s["id"] for s in talkback.speech_order(settings)], ["microsoft", "openrouter", "groq"])
+        self.assertEqual([s["id"] for s in talkback.speech_order(settings)], ["microsoft", "openrouter", "groq", "gemini"])
 
     def test_the_free_windows_voice_is_the_second_one_tried(self):
         settings = self.settings()
         self.assertEqual([s["id"] for s in talkback.speech_order(settings)],
-                         ["openrouter", "microsoft", "groq"])
+                         ["openrouter", "microsoft", "groq", "gemini"])
 
     def test_the_secondary_voice_is_chosen_without_becoming_the_primary(self):
         settings = self.settings()
@@ -276,7 +289,7 @@ class WhichSourceSpeaks(SettingsFile):
     def test_a_source_without_a_key_stays_in_the_menu_but_is_marked(self):
         settings = self.settings()
         rows = talkback.voice_menu(settings)
-        self.assertEqual([row["id"] for row in rows], ["openrouter", "groq"])   # Microsoft is the backup, not a choice
+        self.assertEqual([row["id"] for row in rows], ["openrouter", "groq", "gemini"])  # Microsoft is the backup, not a choice
         self.assertTrue(rows[0]["label"].endswith("(no key)"))
         self.assertFalse(any(row["id"] == "microsoft" for row in rows))
 
@@ -386,7 +399,7 @@ class Speaking(SettingsFile):
         """The secondary voice is the fallback, so a keyed Groq does not jump in front of it."""
         key = self.dir / "groq.local"
         key.write_text("a-key", encoding="utf-8")
-        sources = [talkback.SOURCES[0], dict(talkback.SOURCES[1], key=f"file:{key}"), talkback.SOURCES[2]]
+        sources = [talkback.SOURCES[0], dict(talkback.SOURCES[1], key=f"file:{key}"), talkback.SOURCES[-1]]
         settings = self.settings({"version": talkback.SETTINGS_VERSION, "sources": sources,
                                   "primary": "openrouter"})
         spoken = []
@@ -397,7 +410,7 @@ class Speaking(SettingsFile):
     def test_a_source_with_a_key_speaks_before_microsoft(self):
         key = self.dir / "openrouter.local"
         key.write_text("a-key", encoding="utf-8")
-        sources = [dict(talkback.SOURCES[0], key=f"file:{key}"), talkback.SOURCES[2]]
+        sources = [dict(talkback.SOURCES[0], key=f"file:{key}"), talkback.SOURCES[-1]]
         settings = self.settings({"version": talkback.SETTINGS_VERSION, "sources": sources,
                                   "primary": "openrouter"})
         spoken = []
@@ -417,7 +430,7 @@ class Speaking(SettingsFile):
 
     def test_the_limit_of_another_set_is_not_applied(self):
         settings = self.settings({"version": talkback.SETTINGS_VERSION, "primary": "openrouter",
-                                  "sources": [self.two_sets(), talkback.SOURCES[2]]})
+                                  "sources": [self.two_sets(), talkback.SOURCES[-1]]})
         seen = {}
         self.speak(settings, openai_to_file=lambda text, entry, key_value, path: seen.update(entry),
                    microsoft_to_file=lambda *args: self.fail("Microsoft should not speak"))
@@ -428,7 +441,7 @@ class Speaking(SettingsFile):
         source = self.two_sets()
         source["set"] = "Orpheus"
         settings = self.settings({"version": talkback.SETTINGS_VERSION, "primary": "openrouter",
-                                  "sources": [source, talkback.SOURCES[2]]})
+                                  "sources": [source, talkback.SOURCES[-1]]})
         seen = {}
         self.speak(settings, openai_to_file=lambda text, entry, key_value, path: seen.update(entry),
                    microsoft_to_file=lambda *args: self.fail("Microsoft should not speak"))
@@ -438,7 +451,7 @@ class Speaking(SettingsFile):
     def test_a_failing_source_falls_through_to_the_next(self):
         key = self.dir / "openrouter.local"
         key.write_text("a-key", encoding="utf-8")
-        sources = [dict(talkback.SOURCES[0], key=f"file:{key}"), talkback.SOURCES[2]]
+        sources = [dict(talkback.SOURCES[0], key=f"file:{key}"), talkback.SOURCES[-1]]
         settings = self.settings({"version": 2, "sources": sources, "primary": "openrouter"})
 
         def broken(*args):
@@ -544,6 +557,112 @@ class Cartesia(unittest.TestCase):
             second = talkback.cartesia_voice_id(self.ENTRY, "k")
         self.assertEqual((first, second, opened.call_count), (self.ID, self.ID, 1))
         talkback._CARTESIA_VOICES.clear()
+
+
+class Gemini(SettingsFile):
+    ENTRY = {"engine": "gemini", "base_url": "https://generativelanguage.googleapis.com/v1beta",
+             "model": "gemini-3.8-flash-tts", "voice": "Kore"}
+
+    @staticmethod
+    def clip(frames):
+        out = io.BytesIO()
+        with wave.open(out, "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(24000)
+            wav.writeframes(b"\0\0" * frames)
+        return {"type": "audio", "mime_type": "audio/wav", "data": base64.b64encode(out.getvalue()).decode()}
+
+    def spoken(self, answer, asked=None):
+        """openai_to_file against a stubbed answer; returns the WAV's (rate, frames)."""
+        def opened(opener, request, *args, **options):
+            if asked is not None:
+                asked.append(request)
+            reply = io.BytesIO(json.dumps(answer).encode())
+            reply.headers = {"Content-Type": "application/json"}
+            return reply
+
+        path = self.dir / "speech.wav"
+        with mock.patch("urllib.request.OpenerDirector.open", autospec=True, side_effect=opened):
+            talkback.openai_to_file("Hello there.", self.ENTRY, "made-up-key", str(path))
+        with wave.open(str(path)) as wav:
+            return wav.getframerate(), wav.getnframes()
+
+    def test_the_engine_is_a_source_like_any_keyed_one(self):
+        entry, problems = talkback.clean_source({
+            "id": "gemini", "engine": "gemini", "base_url": self.ENTRY["base_url"], "key": "file:k.local",
+            "sets": [{"name": "Flash", "voice": "Kore", "model": "gemini-3.8-flash-tts"}]})
+        self.assertEqual((entry["engine"], problems), ("gemini", []))
+
+    def test_the_request_is_an_interaction_with_the_key_in_its_own_header_only(self):
+        asked = []
+        self.spoken({"steps": [{"type": "model_output", "content": [self.clip(10)]}]}, asked)
+        [request] = asked
+        self.assertEqual((request.get_method(), request.full_url),
+                         ("POST", "https://generativelanguage.googleapis.com/v1beta/interactions"))
+        self.assertEqual(json.loads(request.data), {
+            "model": "gemini-3.8-flash-tts",
+            "input": [{"type": "user_input", "content": [{"type": "text", "text": "Hello there."}]}],
+            "response_format": {"type": "audio"},
+            "generation_config": {"speech_config": [{"voice": "Kore"}]}})
+        headers = {name.lower(): value for name, value in request.header_items()}
+        self.assertEqual(headers.pop("x-goog-api-key"), "made-up-key")
+        self.assertNotIn("made-up-key", " ".join(headers.values()) + request.full_url + request.data.decode())
+
+    def test_the_last_audio_item_of_the_model_output_is_the_audio(self):
+        answer = {"steps": [
+            {"type": "thought", "content": [self.clip(1)]},
+            {"type": "model_output", "content": [self.clip(10), {"type": "text", "text": "x"}]},
+            {"type": "model_output", "content": [self.clip(240)]}]}
+        self.assertEqual(self.spoken(answer), (24000, 240))
+
+    def test_an_answer_with_no_audio_item_is_talkbacks_own_error(self):
+        for answer in ({}, {"steps": []},
+                       {"steps": [{"type": "model_output", "content": [{"type": "text", "text": "Hello there."}]}]}):
+            with self.subTest(answer=answer), self.assertRaises(talkback.TalkbackError) as refused:
+                self.spoken(answer)
+            self.assertEqual(str(refused.exception), "Gemini answered with no audio")
+
+
+class GeminiReachesAnExistingInstall(SettingsFile):
+    """A version 3 file lists its own sources, so a new built-in one only reaches it through the upgrade."""
+
+    @staticmethod
+    def old(*sources):
+        sources = sources or [entry for entry in talkback.SOURCES if entry["id"] != "gemini"]
+        return {"version": 3, "primary": "groq", "sources": json.loads(json.dumps(sources))}
+
+    @staticmethod
+    def ids(settings):
+        return [entry["id"] for entry in settings["sources"]]
+
+    def test_it_is_added_once_before_microsoft_and_the_primary_stays(self):
+        settings = self.settings(self.old())
+        self.assertEqual(self.ids(settings), ["openrouter", "groq", "gemini", "microsoft"])
+        self.assertEqual((settings["primary"], settings["version"]), ("groq", talkback.SETTINGS_VERSION))
+        self.assertEqual(self.ids(talkback.Settings()), self.ids(settings))
+
+    def test_a_removed_gemini_stays_removed_after_the_upgrade(self):
+        settings = self.settings(self.old())
+        settings["sources"] = [entry for entry in settings["sources"] if entry["id"] != "gemini"]
+        self.assertNotIn("gemini", self.ids(talkback.Settings()))
+
+    def test_a_gemini_the_user_already_has_is_left_alone(self):
+        mine = dict(talkback.SOURCES[0], id="gemini", label="Mine")
+        settings = self.settings(self.old(mine, talkback.SOURCES[-1]))
+        self.assertEqual([entry["label"] for entry in settings["sources"]], ["Mine", "Free (for Windows)"])
+
+    def test_a_full_list_loses_nothing_to_make_room(self):
+        full = [dict(talkback.SOURCES[0], id=f"s{n}") for n in range(talkback.MAX_SOURCES)]
+        self.assertEqual(self.ids(self.settings(self.old(*full))), [f"s{n}" for n in range(talkback.MAX_SOURCES)])
+
+    def test_a_list_that_filled_the_old_cap_of_five_gets_it(self):
+        five = [dict(talkback.SOURCES[0], id=f"s{n}") for n in range(5)]
+        self.assertEqual(self.ids(self.settings(self.old(*five))), ["s0", "s1", "s2", "s3", "s4", "gemini"])
+
+    def test_a_version_2_file_gets_it_too(self):
+        settings = self.settings(dict(self.old(), version=2))
+        self.assertIn("gemini", self.ids(settings))
 
 
 class Prices(unittest.TestCase):

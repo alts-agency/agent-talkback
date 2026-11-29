@@ -11,9 +11,9 @@ The latest release on `main`. Windows 10 and 11; other platforms are not support
 - Any program already running as you can ask Talkback to speak. We accept that, because such a program could make
   sound itself. A web page in your **browser** must not be able to, so a request has to look like it came from a
   program on your machine.
-- The words being spoken go to your primary provider. That is OpenRouter unless you change it to Groq, Cartesia, an
-  endpoint you added or Microsoft (edge-tts). If it fails, they go to the next provider in the order. For a folder with
-  a custom voice, they go to that voice's provider first. Each key goes only to its own provider.
+- The words being spoken go to your primary provider. That is OpenRouter unless you change it to Groq, Gemini, Cartesia,
+  an endpoint you added or Microsoft (edge-tts). If it fails, they go to the next provider in the order. For a folder
+  with a custom voice, they go to that voice's provider first. Each key goes only to its own provider.
 - `send.py` writes one file, `.talkback.json` (a random id and the folder's name), in the folder an agent runs in.
   `settings.json` keeps each agent's name and the last two parts of its folder path; `GET /status` does not return them.
 - The setup window gets Microsoft's voice list from Microsoft when you open the backup voice.

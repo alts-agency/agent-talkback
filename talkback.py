@@ -7,6 +7,7 @@ in secrets/, beside this program, and console.py is where a person puts them. Th
 See README.md.
 """
 import asyncio
+import base64
 import copy
 import ctypes
 import datetime
@@ -30,8 +31,8 @@ SETTINGS = HERE / "settings.json"
 SECRETS = HERE / "secrets"      # one file per source, named after its id; never in git
 LOG = HERE / "talkback.log"
 
-SETTINGS_VERSION = 3
-MAX_SOURCES = 5          # shipped builds carry 5; raise this number to use more (README: Your own voices)
+SETTINGS_VERSION = 4
+MAX_SOURCES = 6          # shipped builds carry 6; raise this number to use more (README: Voices in settings.json)
 MAX_SETS = 8             # voice sets (models) one source may hold; raise this number to use more
 MICROSOFT_RATE = "+14%"
 MAX_CHARS = 800          # a longer reply is spoken from its first sentence or two only
@@ -41,12 +42,13 @@ _SAVE_LOCK = threading.Lock()   # one writer of settings.json, whichever thread 
 _AUDIO_LOCK = threading.Lock()  # one creator of the private audio folder
 AUDIO = None             # this process's own temp folder for speech, made on the first reply
 
-# The two ways a source can be spoken. `openai` covers OpenRouter, Groq and anything else that speaks the
+# The ways a source can be spoken. `openai` covers OpenRouter, Groq and anything else that speaks the
 # OpenAI /audio/speech shape; `microsoft` is edge-tts and needs no key.
 ENGINES = {"openai": "an OpenAI-compatible /audio/speech endpoint, with a key",
            "cartesia": "Cartesia's own /tts/bytes endpoint, with a key",
+           "gemini": "Google's own /interactions endpoint for Gemini speech, with a key",
            "microsoft": "edge-tts, no key needed"}
-KEYED = ("openai", "cartesia")          # the engines that take base_url, key and a model
+KEYED = ("openai", "cartesia", "gemini")  # the engines that take base_url, key and a model
 CARTESIA_VERSION = "2026-08-14"         # the Cartesia-Version header; the only version in Cartesia's spec on 20 Nov 2026
 CARTESIA_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 _CARTESIA_VOICES = {}                   # voice name -> id, looked up once per process
@@ -55,6 +57,11 @@ _CARTESIA_VOICES = {}                   # voice name -> id, looked up once per p
 # voices inside a set. The primary source is tried first and the keyless Windows voice second, so there is always
 # a voice left; speech_order() says the rest. Per source: `set` is the set in use. Per set: `model`, `voice` (the
 # one in use), `voices` (what the tray offers) and `request_limit` (the most characters that model takes per request).
+# Gemini's prebuilt voices, in the order of Google's speech-generation page (read 29 Nov 2026).
+GEMINI_VOICES = ["Zephyr", "Puck", "Charon", "Kore", "Fenrir", "Leda", "Orus", "Aoede", "Callirrhoe", "Autonoe",
+                 "Enceladus", "Iapetus", "Umbriel", "Algieba", "Despina", "Erinome", "Algenib", "Rasalgethi",
+                 "Laomedeia", "Achernar", "Alnilam", "Schedar", "Gacrux", "Pulcherrima", "Achird", "Zubenelgenubi",
+                 "Vindemiatrix", "Sadachbia", "Sadaltager", "Sulafat"]
 SOURCES = [
     {"id": "openrouter", "label": "OpenRouter", "engine": "openai",
      "base_url": "https://openrouter.ai/api/v1", "key": "file:secrets/openrouter.local", "set": "HeyGen",
@@ -66,6 +73,12 @@ SOURCES = [
      "sets": [{"name": "Orpheus", "model": "canopylabs/orpheus-v1-english", "voice": "autumn",
                 "voices": ["autumn", "diana", "hannah", "austin", "daniel", "troy"],
                 "request_limit": 200}]},
+    {"id": "gemini", "label": "Gemini", "engine": "gemini",
+     "base_url": "https://generativelanguage.googleapis.com/v1beta", "key": "file:secrets/gemini.local",
+     "set": "Flash",
+     "sets": [{"name": "Flash", "model": "gemini-3.8-flash-tts", "voice": "Kore", "voices": GEMINI_VOICES},
+              {"name": "Flash-Lite", "model": "gemini-3.8-flash-lite-tts", "voice": "Kore",
+               "voices": GEMINI_VOICES}]},
     {"id": "microsoft", "label": "Free (for Windows)", "engine": "microsoft", "rate": MICROSOFT_RATE,
      "set": "Microsoft Edge",
      "sets": [{"name": "Microsoft Edge", "voice": "en-US-GuyNeural",
@@ -414,12 +427,28 @@ def _one_set(source):
     return source
 
 
+def _with_gemini(saved):
+    """A list saved before Gemini shipped gets it, just ahead of Microsoft, if it has room and none of its own."""
+    sources = saved.get("sources")
+    if not isinstance(sources, list) or not 0 < len(sources) < MAX_SOURCES:
+        return saved
+    rows = [row for row in sources if isinstance(row, dict)]
+    if any("gemini" in (row.get("id"), row.get("engine")) for row in rows):
+        return saved
+    place = next((index for index, row in enumerate(sources)
+                  if isinstance(row, dict) and row.get("engine") == "microsoft"), len(sources))
+    gemini = copy.deepcopy(next(row for row in SOURCES if row["id"] == "gemini"))
+    return dict(saved, sources=[*sources[:place], gemini, *sources[place:]])
+
+
 def upgrade(saved, version):
     """An older settings.json as the current version, keeping every voice and key file already chosen."""
     if version < 2:
         saved = from_v1(saved)
     elif version < 3:
         saved = dict(saved, sources=[_one_set(spec) for spec in saved.get("sources") or []])
+    if version < 4:                # added once: a user who then removes it keeps it removed
+        saved = _with_gemini(saved)
     saved["version"] = SETTINGS_VERSION
     return saved
 
@@ -788,8 +817,26 @@ def _cartesia_request(entry, piece, key):
              "language": "en", "output_format": {"container": "wav", "encoding": "pcm_s16le", "sample_rate": 44100}})
 
 
+def _gemini_request(entry, piece):
+    """(url, payload) for Gemini's text-to-speech: a JSON answer with the audio inside it, in base64."""
+    return (entry["base_url"] + "/interactions",
+            {"model": entry["model"],
+             "input": [{"type": "user_input", "content": [{"type": "text", "text": piece}]}],
+             "response_format": {"type": "audio"},
+             "generation_config": {"speech_config": [{"voice": entry["voice"]}]}})
+
+
+def _gemini_audio(body):
+    """(audio bytes, MIME type) of the last audio item in the model's output."""
+    found = [item for step in json.loads(body).get("steps") or [] if step.get("type") == "model_output"
+             for item in step.get("content") or [] if item.get("type") == "audio" and item.get("data")]
+    if not found:
+        raise TalkbackError("Gemini answered with no audio")
+    return base64.b64decode(found[-1]["data"]), str(found[-1].get("mime_type") or "")
+
+
 def openai_to_file(text, entry, key, path):
-    """Speak through an OpenAI-compatible endpoint and save the audio as one WAV file.
+    """Speak through a keyed endpoint (any of KEYED) and save the audio as one WAV file.
 
     The reply may come back as a WAV file or as raw PCM with `rate=` in its Content-Type; both are joined
     into `path`. `request_limit` splits longer text into parallel requests (Groq takes 200 characters).
@@ -807,6 +854,9 @@ def openai_to_file(text, entry, key, path):
         if entry.get("engine") == "cartesia":
             url, payload = _cartesia_request(entry, piece, key)
             headers = _cartesia_headers(key)
+        elif entry.get("engine") == "gemini":
+            url, payload = _gemini_request(entry, piece)
+            headers = {"x-goog-api-key": key, "Content-Type": "application/json", "User-Agent": "talkback"}
         else:
             url, payload = _speech_request(entry, piece, fmt)
             headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json", "User-Agent": "talkback"}
@@ -819,6 +869,8 @@ def openai_to_file(text, entry, key, path):
         fmt = entry.get("format") or "wav"
         if entry.get("engine") == "cartesia":
             return ask(piece)
+        if entry.get("engine") == "gemini":
+            return _gemini_audio(ask(piece)[0])
         try:
             return ask(piece, fmt)
         except urllib.error.HTTPError as error:
