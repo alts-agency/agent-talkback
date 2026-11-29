@@ -6,8 +6,10 @@ Agent Talkback reads your AI agents' replies out loud on Windows 10 and 11. Your
 finishes a turn. Talkback picks the part worth hearing, picks the voice, and speaks it. You switch it off from the tray
 when you are in a meeting. If you run several agents, each folder an agent works in can have its own voice.
 
-It works with Claude Code, Codex, Hermes Agent and any script that can run a command or send an HTTP request. Your
-reply text goes only to your text-to-speech providers: the one you choose, and the ones it falls back to if that fails.
+It works with any AI agent that can run a command or send an HTTP request when it finishes a turn: Claude Code, Codex,
+Cursor, Grok Build, Hermes Agent, your own scripts. An agent that reads this README can set it up for itself
+([For an agent setting this up](#for-an-agent-setting-this-up)). Your reply text goes only to your text-to-speech
+providers: the one you choose, and the ones it falls back to if that fails.
 
 The three providers it ships with that take a key have free voice models: HeyGen Voice on OpenRouter, Orpheus on Groq,
 and Gemini's two TTS models (Flash and Flash-Lite) on Google AI Studio's free tier. **On the free tier, Google may use the text to improve
@@ -59,11 +61,14 @@ Talkback saves the Python it runs on as `pythonw` in `settings.json`, and `send.
 Talkback has started once, any Python can run `send.py`. Before then, `send.py` uses the `pythonw.exe` next to the
 Python that ran it, which needs the packages, so the examples below use the Python inside `.venv`.
 
-`send.py` takes the reply in three ways:
+`send.py` takes the reply in four ways:
 
 - `--text "the reply"` on the command line
-- hook JSON on stdin, with the reply in `last_assistant_message`, `response`, `message` or `extra.assistant_response`
-- hook JSON as the last argument, with the reply in `last-assistant-message` (what Codex sends)
+- plain text on stdin
+- hook JSON on stdin, or as the last argument (what Codex sends). The reply is read from the first of
+  `last_assistant_message`, `assistant_response`, `response`, `message` or `text`, at the top level or under `extra`,
+  in any spelling: `lastAssistantMessage` and `last-assistant-message` are the same name
+- hook JSON with the reply anywhere else: name it with `--field`, as a dotted path (`--field result.final_text`)
 
 ### Claude Code
 
@@ -104,6 +109,37 @@ turn and passes the reply as a JSON argument. It allows one `notify` command, so
 notify = ['C:\tools\talkback\.venv\Scripts\python.exe', 'C:\tools\talkback\send.py', '--source', 'codex']
 ```
 
+### Cursor
+
+Add an `afterAgentResponse` hook to `%USERPROFILE%\.cursor\hooks.json`, or to a project's `.cursor\hooks.json`.
+Cursor sends the finished reply on stdin as `text`.
+
+```json
+{
+  "version": 1,
+  "hooks": {
+    "afterAgentResponse": [
+      { "command": "C:\\tools\\talkback\\.venv\\Scripts\\python.exe C:\\tools\\talkback\\send.py --source cursor" }
+    ]
+  }
+}
+```
+
+### Grok Build
+
+Put a `Stop` hook in `%USERPROFILE%\.grok\hooks\talkback.json`. Grok sends the turn's event as JSON on stdin, and
+`send.py` reads the reply from it.
+
+```json
+{
+  "hooks": {
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "C:\\tools\\talkback\\.venv\\Scripts\\python.exe C:\\tools\\talkback\\send.py --source grok", "timeout": 15 }] }
+    ]
+  }
+}
+```
+
 ### Hermes Agent
 
 [Hermes Agent](https://github.com/NousResearch/hermes-agent) runs
@@ -135,6 +171,18 @@ Or post to Talkback directly. It answers `202` when the reply is queued:
 Invoke-RestMethod -Method Post -Uri http://127.0.0.1:47800/say -ContentType application/json `
   -Body '{"text": "Build finished, all tests pass.", "source": "ci"}'
 ```
+
+### For an agent setting this up
+
+If you are an AI agent asked to connect yourself to Talkback:
+
+1. Install it as in [Install](#install) if `send.py` is not there yet.
+2. Find the hook your harness runs when a turn ends (Stop, notify, afterAgentResponse, post_llm_call or the like) and
+   point it at `send.py` with the Python inside `.venv`, and `--source <your name>`.
+3. If the hook passes JSON, check which field holds your final reply. If it is not one of the names above, add
+   `--field <path>`. If your harness has no hook, run `send.py --text "<your reply>"` yourself at the end of each turn.
+4. Test it: `send.py --source <your name> --text "Talkback is connected."`, then read the last line of `talkback.log`.
+5. Add the line from [Choose what is spoken](#choose-what-is-spoken) to your instructions file, so you are heard in short.
 
 ### Choose what is spoken
 

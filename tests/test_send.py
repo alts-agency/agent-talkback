@@ -173,3 +173,27 @@ class Helpers(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AnyAgent(unittest.TestCase):
+    """Any agent can hand over its reply: plain text, or JSON under any spelling of the usual names, or a named field."""
+
+    def test_the_usual_names_in_any_spelling(self):
+        for raw in ('{"last_assistant_message": "Done."}', '{"last-assistant-message": "Done."}',
+                    '{"lastAssistantMessage": "Done."}', '{"text": "Done."}', '{"response": "Done."}',
+                    '{"extra": {"assistant_response": "Done."}}'):
+            self.assertEqual(send.reply_text(raw), "Done.", raw)
+
+    def test_plain_text_on_stdin_is_the_reply(self):
+        self.assertEqual(send.reply_text("Build finished.\n"), "Build finished.")
+        self.assertEqual(send.agent_folder("Build finished."), os.getcwd())
+        self.assertFalse(send.is_helper("Build finished."))
+
+    def test_a_named_field_wins(self):
+        raw = '{"message": "status", "result": {"final": "The real reply."}}'
+        self.assertEqual(send.reply_text(raw, "result.final"), "The real reply.")
+        self.assertEqual(send.reply_text(raw, "result.missing"), "")
+
+    def test_nothing_usable_is_nothing(self):
+        self.assertEqual(send.reply_text('{"session_id": "abc", "cwd": "C:/x"}'), "")
+        self.assertEqual(send.reply_text("[1, 2]"), "")

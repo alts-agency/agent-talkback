@@ -1,6 +1,13 @@
 # Changelog
 What a user of Talkback would notice. Format follows Keep a Changelog; versions follow semver.
 
+## [0.4.4] - 2026-11-29
+
+### Added
+- Any agent can hand over its reply: plain text on stdin, the usual JSON field names in any spelling
+  (`lastAssistantMessage` and `last_assistant_message` are one name), Cursor's `text`, or any field named with
+  `--field`. The README has hooks for Cursor and Grok Build, and steps for an agent that sets itself up.
+
 ## [0.4.3] - 2026-11-29
 
 ### Added

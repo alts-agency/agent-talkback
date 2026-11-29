@@ -45,11 +45,20 @@ def saved_setting(name, default):
         return default
 
 
+def _hook(raw):
+    """The hook's JSON as a dict; {} for plain text or anything else."""
+    try:
+        data = json.loads(raw or "{}")
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def agent_folder(raw=None):
     """The folder the agent runs in. For a hook: Claude Code's project folder (its hook `cwd` follows every `cd`),
     else the hook JSON's `cwd`. By hand: the current folder."""
     if raw:
-        return os.environ.get("CLAUDE_PROJECT_DIR") or json.loads(raw).get("cwd") or os.getcwd()
+        return os.environ.get("CLAUDE_PROJECT_DIR") or _hook(raw).get("cwd") or os.getcwd()
     return os.getcwd()
 
 
@@ -125,13 +134,35 @@ def deliver(text, source="agent", port=None, only=None, set_name=None, voice=Non
     return False
 
 
-def reply_text(raw):
-    """The reply in a hook's JSON: Claude Code's last_assistant_message, Codex's last-assistant-message,
-    or Hermes' extra.assistant_response (its post_llm_call shell hook)."""
-    data = json.loads(raw or "{}")
-    return (data.get("last_assistant_message") or data.get("last-assistant-message")
-            or (data.get("extra") or {}).get("assistant_response")
-            or data.get("response") or data.get("message") or "")
+REPLY_FIELDS = ("lastassistantmessage", "assistantresponse", "response", "message", "text")
+
+
+def _plain(key):
+    """A field name without case, `_` or `-`: last_assistant_message, last-assistant-message and lastAssistantMessage
+    are one name."""
+    return re.sub(r"[_-]", "", str(key)).casefold()
+
+
+def reply_text(raw, field=None):
+    """The reply an agent hands over: plain text, or hook JSON. In JSON, `field` (a dotted path such as
+    extra.assistant_response) when given, else the first of REPLY_FIELDS found at the top level or under `extra`,
+    in any spelling of the name."""
+    try:
+        data = json.loads(raw or "{}")
+    except ValueError:
+        return (raw or "").strip()
+    if not isinstance(data, dict):
+        return data if isinstance(data, str) else ""
+    if field:
+        for part in field.split("."):
+            data = data.get(part) if isinstance(data, dict) else None
+        return data if isinstance(data, str) else ""
+    for scope in (data, data.get("extra") if isinstance(data.get("extra"), dict) else {}):
+        found = {_plain(key): value for key, value in scope.items() if isinstance(value, str) and value.strip()}
+        for name in REPLY_FIELDS:
+            if name in found:
+                return found[name]
+    return ""
 
 
 def is_helper(raw, jobs=Path.home() / ".claude" / "jobs", terminal=Path.home() / ".cchelper"):
@@ -141,7 +172,7 @@ def is_helper(raw, jobs=Path.home() / ".claude" / "jobs", terminal=Path.home() /
     A helper started in a terminal has no job folder, so the tool that starts it marks it with
     `~/.cchelper/<session id>.json`.
     """
-    session = json.loads(raw or "{}").get("session_id")
+    session = _hook(raw).get("session_id")
     if not session:
         return False
     if re.fullmatch(r"[0-9A-Za-z-]{8,64}", str(session)) and (terminal / f"{session}.json").exists():
@@ -160,6 +191,7 @@ def main():
     args = argparse.ArgumentParser()
     args.add_argument("--source", default="agent")
     args.add_argument("--text")
+    args.add_argument("--field", help="where the reply is in the hook's JSON, as a dotted path (extra.assistant_response)")
     args.add_argument("payload", nargs="?", help="hook JSON as an argument (Codex notify passes it here)")
     a = args.parse_args()
     text, raw = a.text, None
@@ -167,7 +199,7 @@ def main():
         raw = a.payload or sys.stdin.buffer.read().decode("utf-8")
         if is_helper(raw):
             return
-        text = reply_text(raw)
+        text = reply_text(raw, a.field)
     if text:
         deliver(text, a.source, talker=talker_for(agent_folder(raw)))
 
