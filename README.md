@@ -1,6 +1,6 @@
 # Agent Talkback
 
-![Agent Talkback: speaks your agents' replies on Windows](assets/social-preview.png)
+![The Agent Talkback setup window: a primary voice, a backup voice, the voice providers and the switches](docs/images/setup-window.png)
 
 Agent Talkback reads your AI agents' replies out loud on Windows 10 and 11. Your agent sends the reply text when it
 finishes a turn. Talkback picks the part worth hearing, picks the voice, and speaks it. You switch it off from the tray
@@ -16,7 +16,9 @@ and Gemini's two TTS models (Flash and Flash-Lite) on Google AI Studio's free ti
 its products** (Google's [pricing page](https://ai.google.dev/gemini-api/docs/pricing), row "Used to improve our
 products": Yes). OpenRouter caps its free models at 50 requests a day, or 1,000 once your account has bought at least
 $10 of credits ([OpenRouter pricing](https://openrouter.ai/pricing)). Making more API keys does not raise
-[its limits](https://openrouter.ai/docs/api-reference/limits).
+[its limits](https://openrouter.ai/docs/api-reference/limits). Google sets the free tier's requests per minute and per
+day for each project; yours are on [AI Studio's rate-limit page](https://aistudio.google.com/rate-limit). When a
+provider answers "too many requests", the next voice speaks.
 
 One key from any of the three is enough. With no key at all, Microsoft Edge's voice speaks for free.
 
@@ -291,6 +293,8 @@ The first time `send.py` sends from a folder, it writes `.talkback.json` there:
 
 Open **Voices by Agent** in the setup window and click **Change** to see your folders. A folder appears after its first
 spoken reply, shown by the last two parts of its path, with the most recent first.
+
+![Voices by Agent: four folders, each with its voice, a Custom switch and an Active switch](docs/images/voices-by-agent.png)
 
 - With its **Active** switch off, a folder is silent ([Choose which agents speak](#choose-which-agents-speak)). Its
   voice choice stays. Switch **Active** on to hear it again.
