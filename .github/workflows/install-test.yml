@@ -1,0 +1,38 @@
+name: install-test
+on:
+  push:
+    branches: [install-test]
+jobs:
+  no-python:
+    runs-on: windows-latest
+    steps:
+      - name: What the machine has
+        shell: pwsh
+        run: |
+          [Environment]::OSVersion.VersionString
+          Get-Command winget -ErrorAction SilentlyContinue | Format-List Source
+          Get-Command py, python -All -ErrorAction SilentlyContinue | Format-Table Source
+      - name: Hide every Python
+        shell: pwsh
+        run: |
+          $keep = ($env:PATH -split ';') | Where-Object { $_ -notmatch 'Python|hostedtoolcache' }
+          "PATH=$($keep -join ';')" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          Remove-Item C:\Windows\py.exe, C:\Windows\pyw.exe -Force -ErrorAction SilentlyContinue
+      - name: Check no Python is left
+        shell: powershell
+        run: |
+          Get-Command py, python, python3 -All -ErrorAction SilentlyContinue | Format-Table Source
+      - name: The pasted line (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          irm https://raw.githubusercontent.com/alts-agency/agent-talkback/install-test/install.ps1 | iex
+      - name: What was installed
+        if: always()
+        shell: powershell
+        run: |
+          $d = "$env:LOCALAPPDATA\Programs\AgentTalkback"
+          Get-ChildItem $d -Name | Select-Object -First 40
+          if (Test-Path "$d\talkback.log") { Get-Content "$d\talkback.log" }
+          Get-ChildItem "$env:LOCALAPPDATA\Programs\Python" -Name -ErrorAction SilentlyContinue
+          if (Test-Path "$d\.venv\Scripts\python.exe") { & "$d\.venv\Scripts\python.exe" -c "import sys, edge_tts, pystray, tkinter; print(sys.version)" }
+          Get-NetTCPConnection -LocalPort 47800 -State Listen -ErrorAction SilentlyContinue | Format-Table OwningProcess
