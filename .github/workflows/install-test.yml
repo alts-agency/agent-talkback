@@ -31,6 +31,7 @@ jobs:
         shell: powershell
         run: |
           $d = "$env:LOCALAPPDATA\Programs\AgentTalkback"
+          Start-Sleep -Seconds 30
           Get-ChildItem $d -Name | Select-Object -First 40
           if (Test-Path "$d\talkback.log") { Get-Content "$d\talkback.log" }
           Get-ChildItem "$env:LOCALAPPDATA\Programs\Python" -Name -ErrorAction SilentlyContinue
