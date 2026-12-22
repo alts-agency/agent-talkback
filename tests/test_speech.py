@@ -55,7 +55,7 @@ class SpokenWords(unittest.TestCase):
 class StripForSpeech(unittest.TestCase):
     def test_markdown_is_removed(self):
         self.assertEqual(talkback._strip_for_speech("Run `pip install talkback` and read **the docs**."),
-                         "Run and read the docs.")
+                         "Run pip install talkback and read the docs.")
 
     def test_links_and_urls_go_but_their_words_stay(self):
         self.assertEqual(talkback._strip_for_speech("See [the log](https://example.com/a/b)."),

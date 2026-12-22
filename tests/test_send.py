@@ -110,13 +110,18 @@ class IdFile(unittest.TestCase):
         self.assertEqual(talker["name"], "my-project")
 
     def test_the_talker_goes_in_the_request_and_a_console_test_has_none(self):
-        with mock.patch("urllib.request.urlopen") as opened:
-            send.deliver("Done.", "claude", 1, talker={"id": "i", "name": "n", "folder": "f"})
-            send.deliver("Testing.", "console", 1, only="openrouter")
+        here = os.getcwd()
+        with tempfile.TemporaryDirectory() as folder, mock.patch("urllib.request.urlopen") as opened:
+            os.chdir(folder)              # a send from this checkout has its own id file
+            try:
+                send.deliver("Done.", "claude", 1, talker={"id": "i", "name": "n", "folder": "f"})
+                send.deliver("Testing.", "console", 1, only="openrouter")
+                self.assertFalse(Path(".talkback.json").exists())
+            finally:
+                os.chdir(here)
         bodies = [json.loads(call.args[0].data) for call in opened.call_args_list]
         self.assertEqual(bodies[0]["talker"], {"id": "i", "name": "n", "folder": "f"})
         self.assertNotIn("talker", bodies[1])
-        self.assertFalse(Path(".talkback.json").exists())
 
 
 class StartedWith(unittest.TestCase):

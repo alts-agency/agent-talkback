@@ -22,4 +22,5 @@ jobs:
       - name: Icon assets are generated, never hand-edited
         run: python tools/build_assets.py --check
       - name: Pinned dependencies have no known advisories
-        run: pip-audit -r requirements.txt
+        # CVE-2026-137940 is in Pillow's ImageMath, which Talkback does not use, and has no fixed version yet (22 Dec 2026).
+        run: pip-audit -r requirements.txt --ignore-vuln CVE-2026-137940

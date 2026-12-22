@@ -11,13 +11,24 @@ The latest release on `main`. Windows 10 and 11; other platforms are not support
 - Any program already running as you can ask Talkback to speak. We accept that, because such a program could make
   sound itself. A web page in your **browser** must not be able to, so a request has to look like it came from a
   program on your machine.
-- The words being spoken go to your primary provider. That is OpenRouter unless you change it to Groq, Gemini, Cartesia,
-  an endpoint you added or Microsoft (edge-tts). If it fails, they go to the next provider in the order. For a folder
-  with a custom voice, they go to that voice's provider first. Each key goes only to its own provider.
+- The words being spoken go to the top source in your voice order that can speak; if it fails, to the next one. Phonon
+  runs on your computer, so the words it speaks stay there, and a new install has it first. OpenRouter, Groq, Gemini,
+  Cartesia and an endpoint you added receive the words they speak. For a folder with a custom voice, they go to that
+  voice's source first. Each key goes only to its own provider.
+- Phonon's model and its 30 voices (about 72 MB) are downloaded once from `huggingface.co`, over HTTPS, at pinned
+  revisions, into `voice/` in the Talkback folder: by the installer, or before Phonon first speaks when files are
+  missing. The model is checked against its SHA-256. No key and no reply text goes with those requests. Once the files
+  are there, Phonon asks nothing of the network.
+- When an agent waits for you, the words are `<folder name> is waiting for you.`, with the name from **Voices by Agent**.
+  `send.py --waiting` sends Talkback nothing else the agent's hook says, such as the command or question it is asking about.
 - `send.py` writes one file, `.talkback.json` (a random id and the folder's name), in the folder an agent runs in.
   `settings.json` keeps each agent's name and the last two parts of its folder path; `GET /status` does not return them.
   `talkback.log` has an agent's name only in the line for a reply dropped because its folder is switched off.
-- The setup window gets Microsoft's voice list from Microsoft when you open the backup voice.
+- When you open the voices of an OpenRouter model, or type one, the setup window reads OpenRouter's public model
+  list, without a key. For a Cartesia model it reads Cartesia's voice list, with your Cartesia key, which goes only to
+  Cartesia. **Test** in the window sends a fixed test line and that provider's key to that provider.
+- After an update, Talkback and its setup window end an older copy of Talkback on its own port: only the one process
+  listening on `127.0.0.1` there, after its `/status` answers like Talkback with a lower settings version.
 - So that helper sessions are not spoken, `send.py` reads the `TALKBACK_QUIET` environment variable and checks whether
   a file named after the session id is in `%USERPROFILE%\.talkback\quiet`. It does not open that file.
 - Keys stay in your own files or environment. They are never in this repository, the log, the settings that

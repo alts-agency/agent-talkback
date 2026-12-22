@@ -1,6 +1,7 @@
 # secrets
-Your keys live in this folder: one file per source, named after the source's id (`openrouter.local`, `groq.local`).
-Each file holds one key and nothing else.
+Your keys live in this folder: one file per key, named after the source's id (`openrouter.local`, `groq.local`). A
+source's further keys are numbered: `openrouter.2.local`, `openrouter.3.local`. Each file holds one key and nothing
+else.
 
 `console.py` writes them here when you paste a key, so you never need to open these files by hand. The program reads
 a key at every reply, which means a new key works without a restart.

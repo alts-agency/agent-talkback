@@ -1,4 +1,4 @@
-"""The security review of task T-4: guarantee 3 of SECURITY.md, then one class per finding.
+"""The security review: guarantee 3 of SECURITY.md, then one class per finding.
 
     python -m unittest discover -s tests -v
 
@@ -84,16 +84,14 @@ class Guarantee3PrivateAudio(Speaking):
         """The path one reply was played from, through the real writer; only the provider and the player are stubs."""
         paths = []
 
-        def play(path, stop):
+        def play(path, stop, volume=100):
             self.assertTrue(Path(path).is_file())
             self.assertGreater(Path(path).stat().st_size, 0)
             paths.append(Path(path).resolve())
             return "ended"
 
-        def edge(text, voice, rate, path):
-            Path(path).write_bytes(b"mp3")
-
-        with mock.patch.object(talkback, "play", play), mock.patch.object(talkback, "microsoft_to_file", edge), \
+        with mock.patch.object(talkback, "play", play), \
+                mock.patch.object(talkback, "audio_sessions", lambda: []), \
                 mock.patch("urllib.request.OpenerDirector.open", lambda *a, **k: Answer(wav_bytes())):
             speaker.speak(REPLY, "test", only=source_id)
         self.assertEqual(len(paths), 1, self.logged())
@@ -106,7 +104,7 @@ class Guarantee3PrivateAudio(Speaking):
         split = self.source(speaker, "groq")                   # several requests in parallel, one file
         talkback.active_set(split)["request_limit"] = 40
         paths = [self.played(speaker, source_id)
-                 for source_id in ("openrouter", "openrouter", "groq", "microsoft", "microsoft")]
+                 for source_id in ("openrouter", "openrouter", "groq", "groq")]
         folders = {path.parent for path in paths}
         self.assertEqual(len(folders), 1)
         folder = folders.pop()
@@ -134,7 +132,7 @@ class F1KeyInTheLog(Speaking):
         entry = self.source(speaker, "openrouter")
         entry["base_url"] = "http://127.0.0.1:9/v1"            # the header is refused before anything is sent
         (talkback.SECRETS / "openrouter.local").write_bytes(file_bytes)
-        with mock.patch.object(talkback, "play", lambda path, stop: "ended"):
+        with mock.patch.object(talkback, "play", lambda path, stop, volume=100: "ended"):
             speaker.speak(REPLY, "test", only="openrouter")
         return self.logged()
 
@@ -293,7 +291,7 @@ class F4ReplyTextInTheLog(Speaking):
         speaker = self.speaker()
         self.source(speaker, "openrouter")
 
-        def fail(text, entry, key, path):
+        def fail(text, entry, key, path, **kwargs):
             raise error_for(text)
 
         with mock.patch.object(talkback, "openai_to_file", fail):
@@ -301,7 +299,7 @@ class F4ReplyTextInTheLog(Speaking):
         return self.logged()
 
     def test_f4_text_the_error_escapes_stays_out_of_the_log(self):
-        """JSON can carry a lone surrogate; encoding it (edge-tts does) raises an error that quotes the whole reply
+        """JSON can carry a lone surrogate; encoding it (a voice does) raises an error that quotes the whole reply
         with its line breaks escaped, so the exact copy is not found."""
         log = self.failing_with("The first line has a canary-word.\nThe second line has \ud800 in it.", unicode_error)
         self.assertNotIn("canary-word", log)
@@ -418,8 +416,9 @@ class F6ForgedLogLines(Speaking, LocalServers):
         speaker = self.speaker()
         self.source(speaker, "openrouter")
         before = len(self.logged().splitlines()) if talkback.LOG.exists() else 0
-        with mock.patch.object(talkback, "openai_to_file", lambda *args: None), \
-                mock.patch.object(talkback, "play", lambda path, stop: "ended"):
+        with mock.patch.object(talkback, "openai_to_file", lambda *args, **kwargs: None), \
+                mock.patch.object(talkback, "play", lambda path, stop, volume=100: "ended"), \
+                mock.patch.object(talkback, "audio_sessions", lambda: []):
             speaker.speak(REPLY, "test", only="openrouter", set_name="HeyGen",
                           voice="v\n2026-01-01 00:00:00 forged: line\n" + "x" * 5000)
         added = self.logged().splitlines()[before:]

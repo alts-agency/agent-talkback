@@ -1,15 +1,17 @@
-"""Build Agent Talkback's icon assets from the same brand chevron the tray draws.
+"""Build Agent Talkback's assets: the icons from the same brand chevron the tray draws, and the waiting chime.
 
     python tools/build_assets.py            write assets/
     python tools/build_assets.py --check    exit 1 if any asset is out of date
 
 Assets are generated, never hand-edited: the tray and the window have to be the same mark, so there is one artwork
 (`talkback.BRAND_PATH`, the chevron of alts-agency's mark-white.svg) and one palette. Everything is drawn at 4x and
-scaled down, which keeps the 16 px version crisp.
+scaled down, which keeps the 16 px version crisp. The chime is two sine notes computed here, not a recording.
 """
 import io
+import math
 import struct
 import sys
+import wave
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -19,6 +21,9 @@ from talkback import (BRAND_PATH, BRAND_SCALE, BRAND_SHIFT, ICON_BLACK, ICON_WHI
                       chevron_points, icon_image)
 
 ICO_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
+CHIME_RATE = 22050
+CHIME_NOTES = ((659.25, 0.16), (880.0, 0.34))     # (hertz, seconds): E5 then A5, rising like a question
+CHIME_PEAK = 0.22                                 # of full scale: quieter than a spoken reply
 
 
 def svg():
@@ -58,6 +63,24 @@ def _ico(images):
     return header + entries + b"".join(blobs)
 
 
+def chime():
+    """The two notes as a WAV. Each fades in over 8 ms and dies away, and ends on silence, so neither clicks."""
+    samples = []
+    for hertz, seconds in CHIME_NOTES:
+        count = int(CHIME_RATE * seconds)
+        for index in range(count):
+            at = index / CHIME_RATE
+            loudness = min(1.0, at / 0.008, (count - 1 - index) / (CHIME_RATE * 0.03)) * math.exp(-at * 8)
+            samples.append(round(CHIME_PEAK * 32767 * loudness * math.sin(2 * math.pi * hertz * at)))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as clip:
+        clip.setnchannels(1)
+        clip.setsampwidth(2)
+        clip.setframerate(CHIME_RATE)
+        clip.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+    return buf.getvalue()
+
+
 def render():
     """name -> bytes. Everything in assets/ comes from here."""
     return {
@@ -66,6 +89,7 @@ def render():
         "icon-32.png": _png(icon_image(32)),
         "icon-256.png": _png(icon_image(256)),
         "talkback.ico": _ico([icon_image(size) for size in ICO_SIZES]),
+        "waiting-chime.wav": chime(),
     }
 
 

@@ -10,7 +10,7 @@ written. When this file and existing code disagree, the code wins and this file 
 - Do not describe a feature the code does not have. Line numbers, versions and paths go stale: name the symbol.
 
 ## Code
-- Python 3.10+. Standard library first. A new dependency needs a reason in `AGENTS.md`, not a comment.
+- Python 3.11+. Standard library first. A new dependency needs a reason in the pull request, not a comment.
 - One small program. Split a module only when the file stops being readable in one sitting.
 - Four spaces, 120 columns, `# ── Section name ──────` banners, a module docstring that says what and why.
 - `lower_snake` names. A function is named for what it returns (`what_to_say`), a boolean for the question it
@@ -22,14 +22,14 @@ written. When this file and existing code disagree, the code wins and this file 
 
 ## Layers: sources and providers
 The point of the design is that people add their own without editing ours.
-- A **source** is data: `id`, `label`, `engine`, `base_url`, `key`, `set`, `enabled` (and `rate` for microsoft),
-  with `sets` inside it: each voice set is `name`, `model`, `voice`, `voices`, `request_limit`. Users add them in
-  `settings.json`; list order is priority, the picked source speaks first, and the default Microsoft one is always
-  last so a voice remains. Adding a source or a voice set needs no code.
+- A **source** is data: `id`, `label`, `engine`, `base_url`, `key`, `set`, `enabled`, with
+  `sets` inside it: each voice set is `name`, `model`, `voice`, `voices`, `request_limit`. Users add them in
+  `settings.json`; list order is priority, the picked source speaks first, and a new install lists Phonon, which
+  needs no key, first. Adding a source or a voice set needs no code.
 - A **new endpoint family** is code: one request function and one entry in `ENGINES`, about 20 lines. Anything
   OpenAI-compatible needs none, because `engine: "openai"` already covers it.
 - Adding a source or an engine never changes the tray, the HTTP API or the spoken-words rules.
-- A shipped build carries at most 6 sources (`MAX_SOURCES`) and 8 voice sets in each (`MAX_SETS`), a guard against a
+- A shipped build carries at most 7 sources (`MAX_SOURCES`) and 8 voice sets in each (`MAX_SETS`), a guard against a
   script adding rows by mistake.
 - **Keys live in `secrets/`**, one file per source named after its id. `console.py` is where a person puts one; the
   folder is gitignored. A key never appears in settings, a doc, a log line, an error message or a reply, and no code
@@ -39,7 +39,7 @@ The point of the design is that people add their own without editing ours.
   two palettes (`LIGHT`, `DARK`) so it still opens before `pip install`; a theming package is a dependency the first
   run cannot have. Colours come from the palette, never from a literal in a widget call.
 - The code never calls a source free or paid: that lives in the README, where it can be corrected when a provider
-  changes its terms. In code and the setup window, Microsoft is the only one called free, because it needs no key.
+  changes its terms. In code and the setup window, only Phonon is called free.
 
 ## Data formats
 - Settings keys are `lower_snake` with one meaning each. A new key needs a default, a line in the README, and
@@ -60,9 +60,9 @@ The point of the design is that people add their own without editing ours.
 - State is carried by colour and by the tray title, so a greyscale screenshot and a screen reader both still say
   whether it is on.
 - Everything is drawn at 4× and scaled down; 16 px must read in a taskbar without explanation.
-- The mark exists in: the tray, the window and taskbar icon, `README.md`, the GitHub social preview
-  (`assets/social-preview.png`, rendered from `social/preview.html`) and `assets/talkback.ico` for any packaged
-  launcher.
+- The mark exists in: the tray, the window and taskbar icon, the end card of the demo clip in `README.md`
+  (`docs/images/demo.gif`), the GitHub social preview (`assets/social-preview.png`, rendered from
+  `social/preview.html`) and `assets/talkback.ico` for any packaged launcher.
 
 ## Tests
 - Spoken words are the product: fixtures live in `tests/replies/` and are named for the decision they should take

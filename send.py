@@ -2,6 +2,7 @@
 
 Hook use: the hook's JSON arrives on stdin (Claude Code, Hermes) or as the last argument (Codex notify).
 By hand:  python send.py --source myagent --text "reply text"
+Waiting:  add --waiting on the hook an agent runs when it needs you; only the agent's folder is read from its JSON.
 
 Each folder an agent runs in gets an identity, `.talkback.json`, on its first send: Talkback gives it its own voice.
 """
@@ -22,9 +23,12 @@ PORT = 47800
 ID_FILE = ".talkback.json"
 
 
-def post(port, text, source, only=None, set_name=None, voice=None, talker=None):
-    """Queue one reply. `only` names the one source, `voice` the one voice, which is how the console tests."""
+def post(port, text, source, only=None, set_name=None, voice=None, talker=None, waiting=False):
+    """Queue one reply, or with `waiting` the notice that an agent waits. `only` names the one source, `voice` the one
+    voice, which is how the console tests."""
     body = {"text": text, "source": source}
+    if waiting:
+        body["waiting"] = True
     if only:
         body["only"] = only
     if voice:
@@ -65,8 +69,8 @@ def agent_folder(raw=None):
 def talker_for(folder):
     """{"id", "name", "folder"} from <folder>/.talkback.json, written if there is none; None when that cannot be done.
 
-    An existing file is never rewritten, so the id never changes. The name is only the first suggestion: the console's
-    wins. `folder` is the last two parts of the path, a hint for telling two names apart.
+    An existing file is never rewritten, so the id never changes. `folder` is the last two parts of the path: Voices by
+    Agent shows them, and Talkback says the folder's own name (`name` only for a send with no folder).
     """
     try:
         folder = Path(folder).resolve()
@@ -79,7 +83,7 @@ def talker_for(folder):
         saved = json.loads(path.read_text(encoding="utf-8-sig"))
         return {"id": str(uuid.UUID(saved["id"])), "name": str(saved.get("name") or folder.name),
                 "folder": "/".join(folder.parts[-2:])}
-    except Exception:                                         # the reply is still spoken, in the primary voice
+    except Exception:                                         # the reply is still spoken, in the usual voice
         return None
 
 
@@ -115,11 +119,11 @@ def _encoded(script):
     return base64.b64encode(script.encode("utf-16-le")).decode("ascii")
 
 
-def deliver(text, source="agent", port=None, only=None, set_name=None, voice=None, talker=None):
+def deliver(text, source="agent", port=None, only=None, set_name=None, voice=None, talker=None, waiting=False):
     """Queue this text, starting Talkback if it is not running. True when the program took it."""
     port = port or saved_setting("port", PORT)
     try:
-        post(port, text, source, only, set_name, voice, talker)
+        post(port, text, source, only, set_name, voice, talker, waiting)
         return True
     except OSError:
         pass
@@ -127,7 +131,7 @@ def deliver(text, source="agent", port=None, only=None, set_name=None, voice=Non
     for _ in range(50):
         time.sleep(0.1)
         try:
-            post(port, text, source, only, set_name, voice, talker)
+            post(port, text, source, only, set_name, voice, talker, waiting)
             return True
         except OSError:
             continue
@@ -186,14 +190,19 @@ def main():
     args.add_argument("--source", default="agent")
     args.add_argument("--text")
     args.add_argument("--field", help="where the reply is in the hook's JSON, as a dotted path (extra.assistant_response)")
+    args.add_argument("--waiting", action="store_true",
+                      help="the agent waits for you: for its permission or question hook")
     args.add_argument("payload", nargs="?", help="hook JSON as an argument (Codex notify passes it here)")
     a = args.parse_args()
     text, raw = a.text, None
-    if text is None:
+    if a.waiting:     # nothing the hook says is sent on: it can quote a command or a question
+        text = ""
+        raw = a.payload or ("" if sys.stdin.isatty() else sys.stdin.buffer.read().decode("utf-8"))
+    elif text is None:
         raw = a.payload or sys.stdin.buffer.read().decode("utf-8")
         text = reply_text(raw, a.field)
-    if text and not is_quiet(raw):
-        deliver(text, a.source, talker=talker_for(agent_folder(raw)))
+    if (text or a.waiting) and not is_quiet(raw):
+        deliver(text, a.source, talker=talker_for(agent_folder(raw)), waiting=a.waiting)
 
 
 if __name__ == "__main__":

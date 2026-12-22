@@ -1,6 +1,77 @@
 # Changelog
 What a user of Talkback would notice. Format follows Keep a Changelog; versions follow semver.
 
+## [Unreleased]
+
+## [0.7.0] - 2026-12-22
+
+### Added
+- **Phonon (on your PC)**: a voice that runs on your computer, with no key, 30 English voices to choose from, and sound
+  that starts while the rest of the reply is still being made. A new install has it first in the voice order. Its
+  files (about 72 MB, all 30 voices) are downloaded once into `voice/` in the Talkback folder, by the installer, and
+  then it needs no network. This adds the packages `ptts` and `sounddevice`.
+- `talkback.log` says how long after a reply arrived the first sound came.
+- A provider that turns a key down (401, 402 or 403: a wrong key, or no credit) is left alone for an hour. Saving a new
+  key in the setup window makes Talkback try it at once.
+- Text in backticks is read out (a long path as its last part), and names like `snake_case_name` keep their
+  underscores.
+- Hear when an agent waits for you: a short chime, then `<folder name> is waiting for you.` `docs/agents.md` has
+  the hook for Claude Code, Codex, Grok Build and Hermes Agent (Cursor has none). `"waiting_sound": false` in `settings.json` turns it off.
+- Install or update on Windows by pasting one line into PowerShell. It gets Python if you have none, starts Talkback and speaks a first reply that says what to do next.
+- **Volume** in the setup window and the tray: how loud Talkback speaks, apart from the Windows volume.
+- Other apps go quieter while Talkback speaks and come back after (**Other sounds while speaking**, 30% by default,
+  100% leaves them alone). If Talkback stops in the middle of a reply, it puts their volume back at its next start.
+  This adds the package `pycaw`.
+- `talkback.log` shows how long a reply waited in the queue and how many requests it took.
+- Talkback says the agent's name, the one shown in bold in **Voices by Agent**, before each of its replies. Switch
+  **Reads Agent Names before talkback** off in **Voices by Agent** if you prefer the reply alone.
+- A provider can hold more than one key (**Edit**, **+ Add key**). Talkback takes them in turn, and a key that gets
+  "too many requests" rests while the others carry on. Please note your provider's terms of use on multiple keys.
+- Voices are picked from a list wherever there is one: OpenRouter and Cartesia lists are read from the provider each
+  time, so new voices appear by themselves. A model without a list takes one voice id. **Retry** shows when a list
+  cannot be read, and **Test** says when a voice did not speak.
+
+### Changed
+- Codex is connected with its `Stop` hook. The old `notify` line still works; remove it when you add the hook, or replies
+  are spoken twice.
+- After an update, starting Talkback or opening the setup window closes the older Talkback that is still running and
+  puts the new one in its place.
+- **Test** in the setup window speaks from the window itself, so it also works for a model you have not saved yet.
+- The setup window's provider table is now the voice order. A reply tries the providers from the top, and the arrows
+  under **Priority** move a row. The primary voice, the backup voice and **Set as primary** are gone. After the update
+  your old primary is at the top and the others keep their order.
+- Phonon's row moves like the others and has a switch that turns it on or off.
+- Saving a provider's first key moves it to the top of the voice order. A later key leaves the order alone.
+- Talkback reads up to 7 providers. It used to read 6, so a full list still has room for Phonon.
+- A provider without a key shows **(no key)** after its name, and **Add key** instead of **Edit**.
+- A provider's model in use is listed first, in **Edit** and in **Change**.
+- The tray's **Primary Voice** menu is now **Voice** and lists Phonon too. Picking a voice moves its provider to
+  the top.
+- The tray's **Interrupt current** is now **Skip current**: the reply being spoken stops and the next one in line plays. F9 does the same.
+- Each agent folder keeps a voice of its own for every voice set, given out so that as few folders as possible share
+  one. Every provider uses it, so your folders still sound different when the top one fails. Your folders get a new
+  voice once after the update.
+- At the providers after its choice, a Custom folder speaks in its own given voice, not their default.
+- Requests to one provider go one at a time, at least 1.5 s apart. A long reply split into pieces no longer sends
+  them all at once.
+- A provider that answers "too many requests" rests for the time it asks for (Gemini's daily limit: until the
+  daily reset) and is skipped without a request until then.
+- When one voice set of a provider is resting or fails, its other sets are tried before the next provider (Gemini
+  Flash-Lite has its own daily count).
+- `talkback.log` says why a provider rests after "too many requests" (its wait or Google's quota name).
+- **Voices by Agent** shows a folder's own name in bold with its parent folder under it, both cut in the middle to
+  fit; point at a row to see the whole folder.
+
+### Fixed
+- Talkback needs Python 3.11 or newer, because its icon package does. The installer now gets a newer Python when it finds
+  only 3.10.
+- A change saved in the setup window no longer undoes what Talkback wrote a moment before (a folder's new voice or a
+  new folder).
+
+### Removed
+- The free Microsoft Edge voice, **Free (for Windows)**, and the package `edge-tts`. After the update Phonon stands in
+  its place in your voice order, on or off as it was. A folder that had a Microsoft voice gets a Phonon one.
+
 ## [0.5.0] - 2026-11-29
 
 ### Added

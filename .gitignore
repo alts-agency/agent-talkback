@@ -6,6 +6,7 @@ settings.json
 settings.bad.json
 secrets/*
 !secrets/README.md
+voice/
 *.egg-info/
 .venv/
 build/

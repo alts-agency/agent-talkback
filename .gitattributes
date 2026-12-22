@@ -5,3 +5,7 @@
 *.wav binary
 *.mp3 binary
 *.lnk binary
+*.gif binary
+
+# The README's demo clip: shown on GitHub, left out of the release zip the one-line install downloads.
+docs/images/demo.gif export-ignore

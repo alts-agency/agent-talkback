@@ -2,16 +2,14 @@
 
     python console.py          (or  Open console  in the tray menu)
 
-It shows the voice that speaks (Primary) and Microsoft Edge's free Windows voice, which takes over when the primary
-voice fails (Backup). It lists the providers with the key each one has, alphabetically, with the primary one marked
-and a button on every other row that makes it primary. It edits any of them, shows every voice as a tile with its own
-Test, starts Agent Talkback at login, and links to the project's website. It uses Windows'
+It lists the providers in the order a reply tries them, the voice on this PC among them, with an up and
+a down arrow on each row. It changes any row's voice, showing every voice as a tile with its own Test, edits a provider
+and its key, starts Agent Talkback at login, and links to the project's website. It uses Windows'
 light or dark mode, whichever Windows is in.
 
 Every change is written to settings.json and the running program is asked to reload, so nothing restarts and the
 tray never disagrees with this window.
 """
-import asyncio
 import base64
 import copy
 import ctypes
@@ -21,33 +19,67 @@ import queue
 import re
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 import tkinter as tk
+import urllib.parse
 import urllib.request
 import webbrowser
 from importlib import util
 from pathlib import Path
+from tkinter import font as tkfont
 from tkinter import messagebox
 
 HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
-import send      # noqa: E402  one way to hand the running program a reply
+import send      # noqa: E402  its quoting rule for PowerShell
 import talkback  # noqa: E402
 
 WEBSITE = "https://alts.agency"      # the one link in the window, at the very bottom
-PACKAGES = {"edge_tts": "edge-tts", "pystray": "pystray", "PIL": "Pillow"}
-KEY_WORDS = {"ready": "Set", "missing": "Not set", "outside": "Outside secrets"}
+PACKAGES = {"ptts": "ptts", "sounddevice": "sounddevice", "pystray": "pystray", "PIL": "Pillow"}
+KEY_WORDS = {"ready": "Set", "missing": "", "outside": "Outside secrets"}     # without one, the name says so
 MAX_LISTED = 150          # voices drawn at once in the voice list; the filter finds the rest
+FILTER_FROM = 31          # a list this long gets the filter box
+OPENROUTER_VOICES = "https://openrouter.ai/api/v1/models?output_modalities=speech"     # public, no key
+CARTESIA_PAGES = 20       # of 100 voices each: past this the rest are not listed
+REFERENCE_MISSING = "The voice reference could not be found."
+DID_NOT_SPEAK = "This voice did not speak."
+LIST_FAILED = "Could not get the voice list. Showing the voices saved here."
+NO_LIST = "Could not get the voice list."
+TYPING_PAUSE = 700        # ms after the last key before a new model's voices are read
+ONE_TEST = threading.Lock()                                                             # one test line plays at a time
 TILES_ACROSS = 3          # voices on one line of that list
+TILE_NAME_WIDTH = 130     # px a voice's name gets in its tile; a longer one is cut in the middle
+SAVED_KEY = "x" * 12      # what a saved key's masked field holds: the key itself is never put on the screen
+TERMS_NOTE = "Please note your provider's terms of use on multiple keys."
+# The voice order table: one width per column, in pixels, shared by its head and every row. The window is a fixed size.
+ORDER_COLUMNS = (("Priority", 84), ("Provider", 172), ("Model", 282), ("Key", 80), ("Voice", 128), ("", 76), ("", 76))
+ORDER_ROW = 46            # one row's height
+SLIDE_SECONDS = 0.17      # how long rows take to slide to their new places
 
 
 def font(size, weight="normal"):
     return ("Segoe UI", size, weight)
 
 
+FOLDER_HINT_WIDTH = 190
+
+
+def middle_cut(text, width, measure):
+    """The longest head…tail that fits in width; head gets the extra character when they are uneven."""
+    if measure(text) <= width:
+        return text
+    for keep in range(len(text) - 1, 0, -1):
+        cut = text[:(keep + 1) // 2] + "\u2026" + text[len(text) - keep // 2:]
+        if measure(cut) <= width:
+            return cut
+    return "\u2026"
+
+
 # ── Colours: Windows' light or dark mode, whichever it is in ─────────────────────────────────────────
 
-# Windows' own black and white, with Alts Agency's green only where it accents: the link, the primary voice, the
+# Windows' own black and white, with Alts Agency's green only where it accents: the link, the
 # "Set" of a saved key, a focused input and a switch that is on. The window itself stays neutral.
 LIGHT = {"bg": "#F5F6F8", "card": "#FFFFFF", "line": "#E4E6EB", "text": "#1B1D22", "muted": "#6C7280",
          "accent": "#2E6B60", "on_accent": "#FFFFFF", "accent_hover": "#24544B", "accent_soft": "#EDF3F1",
@@ -186,47 +218,69 @@ def speaking(port):
         return None
 
 
-def edge_voices():
-    """Every voice edge-tts offers, as (ShortName, locale, gender); [] when it cannot be asked."""
-    try:
-        import edge_tts
-        return [(voice["ShortName"], voice["Locale"], voice["Gender"])
-                for voice in asyncio.run(edge_tts.list_voices())]
-    except Exception as e:  # offline, or edge-tts not installed yet: the configured voices still show
-        talkback.log(f"console: the full Edge voice list is unavailable ({e!r})")
-        return []
-
-
 # ── The words this window shows ────────────────────────────────────────────────────────────────────
 
 def key_words(entry):
-    """The Key column: where this source's key stands."""
-    if entry.get("engine") == "microsoft":
+    """The Key column: where this source's key stands, or how many it has."""
+    if entry.get("engine") == "local":
         return "Free"
-    return KEY_WORDS[talkback.secret_state(entry)]
+    count = len(talkback.keys_of(entry))
+    return f"{count} keys" if count > 1 else KEY_WORDS[talkback.secret_state(entry)]
+
+
+def key_slots(entry):
+    """Edit provider's key rows: the number of each saved key, or one empty row (None) when there is none."""
+    return [number for number, _ in talkback.keys_of(entry)] or [None]
 
 
 def key_colour(entry, colours):
-    state = "ready" if entry.get("engine") == "microsoft" else talkback.secret_state(entry)
+    state = talkback.secret_state(entry)
     return {"ready": colours["accent"], "missing": colours["muted"], "outside": colours["warn"]}[state]
 
 
 def voice_line(entry, voice_set=None):
-    """The one line per voice: 'nadine (HeyGen | OpenRouter)', 'Guy (Microsoft Edge | Free)'."""
+    """The one line per voice: 'nadine (HeyGen | OpenRouter)', 'Zoey (on your PC)'."""
     voice_set = voice_set or talkback.active_set(entry)
-    where = "Free" if entry["engine"] == "microsoft" else entry["label"]
-    return f"{talkback.voice_name(voice_set['voice'])} ({voice_set['name']} | {where})"
-
-
-def free_source(settings):
-    """The keyless Windows voice that speaks when the primary one fails."""
-    return next((entry for entry in settings["sources"] if entry["engine"] == "microsoft"), None)
+    where = "on your PC" if entry["engine"] == "local" else f"{voice_set['name']} | {entry['label']}"
+    return f"{voice_set['voice']} ({where})"
 
 
 def provider_rows(settings):
-    """The keyed sources, alphabetically by provider name: the only order this window shows them in."""
-    return sorted((entry for entry in settings["sources"] if entry["engine"] in talkback.KEYED),
-                  key=lambda entry: str(entry["label"]).casefold())
+    """Every source in the list's own order, which is the order a reply tries them in."""
+    return list(settings["sources"])
+
+
+def arrow_states(count, index):
+    """(up works, down works) for the row at `index` of `count`."""
+    return index > 0, index < count - 1
+
+
+def name_words(entry):
+    """The Provider column: the name, with '(no key)' while it cannot speak."""
+    return entry["label"] if talkback.can_speak(entry) else entry["label"] + " (no key)"
+
+
+def edit_words(entry):
+    """The button that opens Edit provider."""
+    return "Edit" if talkback.can_speak(entry) else "Add key"
+
+
+def with_new(sources, entry, can_speak):
+    """The list with a provider in it that was not there, or had no key: on top when it can speak, so it is heard;
+    else at the end."""
+    return [entry, *sources] if can_speak else [*sources, entry]
+
+
+def slid(start, end, part):
+    """Where a sliding row is after `part` (0 to 1, or past it) of its time: fast first, settling at the end."""
+    left = 1 - min(max(part, 0.0), 1.0)
+    return round(end + (start - end) * left ** 3)
+
+
+def blend(front, back, share):
+    """`share` of one #rrggbb colour over another: how a control that cannot be used is greyed."""
+    pairs = ((int(front[at:at + 2], 16), int(back[at:at + 2], 16)) for at in (1, 3, 5))
+    return "#" + "".join(f"{round(a * share + b * (1 - share)):02x}" for a, b in pairs)
 
 
 def new_id(label, taken):
@@ -239,9 +293,10 @@ def new_id(label, taken):
 
 
 def model_words(entry):
-    """The Model column: the model in use, and ' +1', ' +2' when the provider holds more."""
+    """The Model column: the model in use (the set's name where a set has no model id, as Phonon's), and ' +1',
+    ' +2' when the provider holds more."""
     others = len(entry["sets"]) - 1
-    model = talkback.active_set(entry).get("model") or "—"
+    model = talkback.active_set(entry).get("model") or talkback.active_set(entry)["name"]
     return f"{model} +{others}" if others else model
 
 
@@ -273,7 +328,7 @@ def _cleaned(spec, count):
     return clean, ""
 
 
-def with_model(entry, model, voice, limit=None):
+def with_model(entry, model, voice, limit=None, voices=None):
     """(source, problem): a copy of `entry` holding one more model, or why not. The set in use stays the same.
 
     The new set copies the format of the set in use: same endpoint, likely the same answer, and the program asks
@@ -287,7 +342,7 @@ def with_model(entry, model, voice, limit=None):
         return None, (f"{entry['label']} already has {talkback.MAX_SETS} models, the most a provider holds. "
                       "Raise MAX_SETS in talkback.py to add more.")
     voice_set = {"name": set_name_for(model, {item["name"] for item in entry["sets"]}), "model": model,
-                 "voice": voice, "voices": [voice]}
+                 "voice": voice, "voices": list(voices) if voices else [voice]}
     if limit:
         voice_set["request_limit"] = int(limit)
     if talkback.active_set(entry).get("format"):
@@ -297,7 +352,7 @@ def with_model(entry, model, voice, limit=None):
     return _cleaned(spec, len(spec["sets"]))
 
 
-def edited_model(entry, name, model, voice, limit=None):
+def edited_model(entry, name, model, voice, limit=None, voices=None):
     """(source, problem): a copy of `entry` whose model `name` has this model, voice and limit, or why not.
 
     The set keeps its format and its place, and its name while the model id stays; a changed model renames it after
@@ -315,7 +370,9 @@ def edited_model(entry, name, model, voice, limit=None):
             spec["set"] = renamed
         voice_set["name"] = renamed
     voice_set.update(model=model, voice=voice)
-    if voice not in voice_set.get("voices", []):
+    if voices:
+        voice_set["voices"] = list(voices)
+    elif voice not in voice_set.get("voices", []):
         voice_set["voices"] = [voice, *voice_set.get("voices", [])]
     if limit:
         voice_set["request_limit"] = int(limit)
@@ -336,25 +393,23 @@ def without_model(entry, name):
 
 
 def model_tabs(entry):
-    """The tabs over the Primary voice list: 'Model 1', 'Model 2' ... in settings' order, the one in use marked."""
-    in_use = talkback.active_set(entry)["name"]
-    return [{"set": voice_set["name"], "label": f"Model {number}", "model": voice_set.get("model") or voice_set["name"],
-             "in_use": voice_set["name"] == in_use} for number, voice_set in enumerate(entry["sets"], start=1)]
+    """The tabs over a voice list: 'Model 1', 'Model 2' ... in settings' order, which has the one in use first."""
+    return [{"set": voice_set["name"], "label": f"Model {number}", "model": voice_set.get("model") or voice_set["name"]}
+            for number, voice_set in enumerate(entry["sets"], start=1)]
 
 
-def voice_rows(entry, set_name=None):
-    """One model's voices in settings' order (the model in use when no name is given), each voice once."""
-    voice_set = next((item for item in entry["sets"] if item["name"] == set_name), None) or talkback.active_set(entry)
-    return [{"set": voice_set["name"], "voice": voice, "note": voice_set["name"]}
-            for voice in dict.fromkeys([*voice_set.get("voices", []), voice_set["voice"]])]
+def saved_voices(voice_set):
+    """The voices a model holds in settings' order, its voice among them, each once."""
+    return list(dict.fromkeys(voice for voice in [*voice_set.get("voices", []), voice_set.get("voice")] if voice))
 
 
 def automatic_choice(settings, talker_id):
-    """The automatic voice as a choice: where a folder's custom voice starts when it is switched on."""
+    """The automatic voice as a choice, given or still to come: where a folder's custom voice starts when switched
+    on."""
     entry = settings.source()
     voice_set = talkback.active_set(entry)
     return {"source": entry["id"], "set": voice_set["name"],
-            "voice": talkback.automatic_voice(talker_id, voice_set)}
+            "voice": talkback.given_voice(settings["talkers"], talker_id, entry["id"], voice_set)}
 
 
 def talker_rows(settings):
@@ -379,7 +434,113 @@ def talker_rows(settings):
 
 def test_words(voice):
     """What Test says, in the voice it is testing."""
-    return f"Testing Talkback in {talkback.voice_name(voice)}'s voice."
+    return f"Testing Talkback in {voice}'s voice."
+
+
+# ── Where a model's voices come from, and what Test says ───────────────────────────────────────────
+
+def voice_kind(entry, model):
+    """Where this model's voices come from: 'fixed' (a list that ships), 'openrouter'
+    or 'cartesia' (the provider is asked), or 'typed' (no list: one voice id)."""
+    engine = entry.get("engine")
+    if engine == "cartesia":
+        return "cartesia"
+    if shipped_voices(entry, model) is not None:
+        return "fixed"
+    return "openrouter" if _host(entry) == "openrouter.ai" else "typed"
+
+
+def _host(entry):
+    return urllib.parse.urlsplit(str(entry.get("base_url") or "")).hostname or ""
+
+
+def shipped_voices(entry, model):
+    """The voice list that ships with Talkback for this model (Gemini, Groq's Orpheus, Phonon), or None."""
+    if entry.get("engine") == "local":
+        return list(talkback.PHONON_VOICES)
+    if entry.get("engine") == "gemini":
+        return list(talkback.GEMINI_VOICES)
+    if _host(entry) != "api.groq.com":
+        return None
+    groq = next(source for source in talkback.SOURCES if source["id"] == "groq")
+    return next((list(item["voices"]) for item in groq["sets"] if item["model"] == model), None)
+
+
+def _read_json(request):
+    with talkback._open_provider(request) as answer:
+        return json.loads(answer.read().decode("utf-8"))
+
+
+def fetch_voices(entry, model, key):
+    """Ask the provider, now, for this model's voices; None when it lists none. Raises when it cannot be asked.
+    OpenRouter's list of speech models is public and no key is sent. Cartesia's list needs the key."""
+    if voice_kind(entry, model) == "openrouter":
+        models = _read_json(urllib.request.Request(OPENROUTER_VOICES, headers={"User-Agent": "talkback"}))["data"]
+        found = next((item for item in models if item.get("id") == model), None)
+        voices = (found or {}).get("supported_voices")
+        return list(dict.fromkeys(str(voice) for voice in voices if voice)) if voices else None
+    if not key:
+        raise talkback.TalkbackError("Add a key for this provider first.")
+    names, after = [], ""
+    for _ in range(CARTESIA_PAGES):
+        query = {"limit": 100, "language": "en", **({"starting_after": after} if after else {})}
+        page = _read_json(urllib.request.Request(
+            f"{talkback._cartesia_origin(entry)}/voices?{urllib.parse.urlencode(query)}",
+            headers=talkback._cartesia_headers(key)))
+        names += [str(item["name"]) for item in page["data"] if item.get("name") and item.get("status") != "archived"]
+        after = page.get("next_page")
+        if not (page.get("has_more") and after):
+            break
+    return list(dict.fromkeys(names)) or None
+
+
+def kept_voices(kind, saved, listed, picked):
+    """What a model offers once `picked` is chosen, which is what agent folders are given voices from. A list just
+    read replaces the saved one; without one, or past MAX_LISTED voices, the saved ones that are still listed stay."""
+    saved = list(saved)
+    if listed is None or kind == "fixed" and len(saved) > 1:
+        kept = saved
+    elif len(listed) <= MAX_LISTED:
+        kept = list(listed)
+    else:
+        kept = [voice for voice in saved if voice in set(listed)]
+    return kept if picked in kept else [picked, *kept]
+
+
+def refusal_words(error):
+    """What Test says when a voice did not speak. A provider's own words are never shown."""
+    if getattr(error, "code", None) == 400:
+        said = getattr(error, "said", None)
+        if said is None:
+            try:
+                said = error.read().decode("utf-8", "replace")
+            except Exception:
+                said = ""
+        if "reference not found" in said.lower():
+            return REFERENCE_MISSING
+    return DID_NOT_SPEAK
+
+
+def try_voice(entry, voice_set, voice, keys, volume, stop):
+    """Speak the test line in `voice` from this window, so a model not saved yet can be tried. '' when it spoke."""
+    request = talkback.request_entry(entry, dict(voice_set, voice=voice))
+    try:
+        if entry["engine"] == "local":                 # no file and no key: it plays as it is made
+            with talkback.speech(test_words(voice), entry, request, voice_set["name"], keys) as say, ONE_TEST:
+                if not stop.is_set():
+                    say(stop, volume)
+            return ""
+        with tempfile.TemporaryDirectory(prefix="talkback-test-") as folder:
+            path = os.path.join(folder, "test.wav")
+            talkback.openai_to_file(test_words(voice), request, keys[0][1], path, source_id=entry["id"],
+                                    set_name=voice_set["name"], keys=keys)
+            with ONE_TEST:                 # Windows has one player here: the test before has let go of it first
+                if not stop.is_set():
+                    talkback.play(path, stop, volume)
+        return ""
+    except Exception as error:
+        talkback.log(f"console: test {entry['id']}/{voice_set['name']} did not speak ({talkback._error_name(error)})")
+        return refusal_words(error)
 
 
 # ── Small widgets: a card, a button, a scrolling list ───────────────────────────────────────────────
@@ -397,7 +558,7 @@ def entry_box(parent, colours, **options):
 def button(parent, text, command, colours, kind="ghost", background=None, **options):
     """A flat button: no outline and no flash when it is clicked, so the hand pointer is the one sign it is a button.
 
-    `ghost` is a row-level button (Change, Edit, Set as primary), `accent` the one action in a dialog, `quiet` the
+    `ghost` is a row-level button (Change, Edit, an arrow), `accent` the one action in a dialog, `quiet` the
     same words in muted text.
     """
     foreground = {"ghost": colours["text"], "accent": colours["accent"], "quiet": colours["muted"]}[kind]
@@ -429,13 +590,14 @@ class Scroll(tk.Frame):
 
     THUMB = 6                     # px wide; the pointer gets a little more room than the ink does
 
-    def __init__(self, parent, colours, height=300):
-        super().__init__(parent, bg=colours["card"])
+    def __init__(self, parent, colours, height=300, bg="card"):
+        surface = colours[bg]
+        super().__init__(parent, bg=surface)
         self.colours, self.first, self.last, self.grab = colours, 0.0, 1.0, None
-        self.canvas = tk.Canvas(self, bg=colours["card"], height=height, highlightthickness=0, bd=0)
-        self.track = tk.Canvas(self, width=self.THUMB + 10, bg=colours["card"], highlightthickness=0, bd=0,
-                               cursor="hand2")
-        self.body = tk.Frame(self.canvas, bg=colours["card"])
+        self.canvas = tk.Canvas(self, bg=surface, height=height, highlightthickness=0, bd=0)
+        self.track = tk.Canvas(self, width=self.THUMB + 10, height=1, bg=surface, highlightthickness=0, bd=0,
+                               cursor="hand2")      # height: it fills what the list gets, and never sets it
+        self.body = tk.Frame(self.canvas, bg=surface)
         self.window = self.canvas.create_window((0, 0), window=self.body, anchor="nw")
         self.canvas.configure(yscrollcommand=self.moved)
         self.canvas.pack(side="left", fill="both", expand=True)
@@ -527,6 +689,72 @@ def hover(widgets, colours, colour_name="hover", cursor="hand2"):
                 pass
 
 
+class Slider(tk.Frame):
+    """A horizontal volume control: accent fill to the knob, the value as a percent beside it."""
+
+    WIDTH = 180
+
+    def __init__(self, parent, colours, value, vmin, vmax, step, on_release):
+        super().__init__(parent, bg=colours["card"])
+        self.colours, self.vmin, self.vmax, self.step = colours, vmin, vmax, step
+        self.on_release = on_release
+        self.value = self.snap(value)
+        self.label = tk.Label(self, text=f"{self.value}%", bg=colours["card"], fg=colours["text"], font=font(11),
+                              width=5, anchor="e")
+        self.label.pack(side="right", padx=(10, 0))
+        height = 24
+        self.canvas = tk.Canvas(self, width=self.WIDTH, height=height, bg=colours["card"], highlightthickness=0, bd=0,
+                                cursor="hand2")
+        self.canvas.pack(side="right")
+        self.canvas.bind("<Button-1>", self.press)
+        self.canvas.bind("<B1-Motion>", self.drag)
+        self.canvas.bind("<ButtonRelease-1>", self.release)
+        self._saved = self.value
+        self.draw()
+
+    def snap(self, raw):
+        raw = max(self.vmin, min(self.vmax, int(round(raw))))
+        steps = round((raw - self.vmin) / self.step)
+        return max(self.vmin, min(self.vmax, self.vmin + steps * self.step))
+
+    def draw(self):
+        self.canvas.delete("all")
+        c, y = self.colours, 12
+        left, right = 8, self.WIDTH - 8
+        span = right - left
+        self.canvas.create_line(left, y, right, y, fill=c["line"], width=4, capstyle=tk.ROUND)
+        frac = (self.value - self.vmin) / (self.vmax - self.vmin) if self.vmax > self.vmin else 0
+        knob = left + frac * span
+        if knob > left:
+            self.canvas.create_line(left, y, knob, y, fill=c["accent"], width=4, capstyle=tk.ROUND)
+        self.canvas.create_oval(knob - 8, y - 8, knob + 8, y + 8, fill=c["card"], outline=c["accent"], width=2)
+
+    def set(self, value):
+        value = self.snap(value)
+        if value == self.value:
+            return
+        self.value = value
+        self.label.configure(text=f"{self.value}%")
+        self.draw()
+
+    def at(self, x):
+        left, right = 8, self.WIDTH - 8
+        frac = max(0.0, min(1.0, (x - left) / max(right - left, 1)))
+        return self.snap(self.vmin + frac * (self.vmax - self.vmin))
+
+    def press(self, event):
+        self.set(self.at(event.x))
+
+    def drag(self, event):
+        self.set(self.at(event.x))
+
+    def release(self, event):
+        self.set(self.at(event.x))
+        if self.value != self._saved:
+            self._saved = self.value
+            self.on_release(self.value)
+
+
 class Switch(tk.Canvas):
     """An on/off switch that reads at a glance: a track that turns accent when it is on, and a knob that slides."""
 
@@ -560,6 +788,7 @@ class Console(tk.Tk):
     """The setup window. It edits the same settings.json the tray reads, and asks the tray to reload."""
 
     def __init__(self):
+        closed = talkback.close_older(talkback.saved_port())   # before Settings(), which would upgrade the file
         super().__init__()
         self.dark = windows_is_dark()
         self.c = DARK if self.dark else LIGHT
@@ -577,9 +806,12 @@ class Console(tk.Tk):
         except tk.TclError:
             pass
         self.settings = talkback.Settings()
+        if closed is not None:           # this folder's Talkback takes the older one's place; WMI takes a moment
+            threading.Thread(target=send.start_talkback).start()
         self.stamp = self._stamp()
         self.results = queue.Queue()     # what the worker threads (the two switches) hand back
         self.provider_signature = None   # the last table drawn, so an unchanged one is not drawn again
+        self.provider_lines, self.provider_order, self.sliding = {}, [], None
         self._build()
         self.refresh()
         self.after(10, lambda: dark_title_bar(self, self.dark))
@@ -591,8 +823,9 @@ class Console(tk.Tk):
     def _build(self):
         self.grid_rowconfigure(0, weight=1)
         self.grid_columnconfigure(0, weight=1)
-        body = self.body = tk.Frame(self, bg=self.c["bg"])
-        body.grid(row=0, column=0, sticky="nsew")
+        self.scroller = Scroll(self, self.c, bg="bg")
+        self.scroller.grid(row=0, column=0, sticky="nsew")
+        body = self.body = self.scroller.body
 
         header = tk.Frame(body, bg=self.c["bg"], padx=24)
         header.pack(fill="x", pady=(22, 14))
@@ -611,19 +844,7 @@ class Console(tk.Tk):
         self.link.bind("<Enter>", lambda event: self.link.configure(font=font(10, "bold underline")))
         self.link.bind("<Leave>", lambda event: self.link.configure(font=font(10, "bold")))
 
-        voices = card(body, self.c)
-        voices.pack(fill="x", padx=24, pady=(0, 18))
-        self.primary = self._voice_row(voices, "PRIMARY VOICE",
-                                       "Your agent will use this model first, if available.",
-                                       self.change_primary, first=True)
-        divider(voices, self.c)
-        self.secondary = self._voice_row(voices, "BACKUP VOICE",
-                                         "Microsoft Edge's voice takes over when the primary voice fails. It needs "
-                                         "Microsoft's servers online, but no key.",
-                                         self.change_secondary)
-
-        self._section(body, "Providers", "Your primary voice comes from one of these.",
-                      ("+  Add provider", self.add_provider))
+        self._section(body, "Voice order", "", ("+  Add provider", self.add_provider))
         self.provider_card = card(body, self.c)
         self.provider_card.pack(fill="x", padx=24, pady=(0, 18))
 
@@ -638,6 +859,15 @@ class Console(tk.Tk):
             switches, "Talkback Voice",
             "Reply text goes to your voice providers only while this is on.",
             self.settings["enabled"], self.toggle_speaking)
+        divider(switches, self.c)
+        self.volume_slider = self._slider_row(
+            switches, "Volume", "How loud Talkback speaks, separate from Windows volume.",
+            self.settings["volume"], 0, 100, 5, self.set_volume)
+        divider(switches, self.c)
+        self.lower_slider = self._slider_row(
+            switches, "Other sounds while speaking",
+            "Other apps are turned down to this level while a reply plays (100% leaves them unchanged).",
+            self.settings["lower_others"], 0, 100, 10, self.set_lower_others)
         divider(switches, self.c)
         self.startup_on = tk.BooleanVar(value=startup_enabled())
         self.switch = self._switch_row(switches, "Start with Windows",
@@ -658,6 +888,7 @@ class Console(tk.Tk):
         self.status.pack(side="left")
         self.install = button(self.bottom, "Install packages", self.install_packages, self.c, "ghost")
         self.bind("<Escape>", lambda event: self.destroy())
+        self.bind("<MouseWheel>", self.scroller.scroll)
 
     def _card_row(self, parent, title, note):
         """One setting in a card: the words on the left, room for its control on the right."""
@@ -677,21 +908,12 @@ class Console(tk.Tk):
         switch.pack(side="right", pady=(2, 0))
         return switch
 
-    def _voice_row(self, parent, heading, note, command, first=False):
-        row = tk.Frame(parent, bg=self.c["card"], padx=18, pady=14)
-        row.pack(fill="x")
-        words = tk.Frame(row, bg=self.c["card"])
-        words.pack(side="left")
-        tk.Label(words, text=heading, bg=self.c["card"], fg=self.c["muted"],
-                 font=font(8, "bold")).pack(anchor="w")
-        value = tk.Label(words, text="", bg=self.c["card"], fg=self.c["accent"] if first else self.c["text"],
-                         font=font(13))
-        value.pack(anchor="w", pady=(3, 0))
-        tk.Label(words, text=note, bg=self.c["card"], fg=self.c["muted"], font=font(9)).pack(anchor="w",
-                                                                                          pady=(2, 0))
-        change = button(row, "Change", command, self.c, "ghost")
-        change.pack(side="right", pady=(4, 0))
-        return {"value": value, "change": change}
+    def _slider_row(self, parent, title, note, value, vmin, vmax, step, on_release):
+        """One slider in a card: the words on the left, the control on the right."""
+        row = self._card_row(parent, title, note)
+        slider = Slider(row, self.c, value, vmin, vmax, step, on_release)
+        slider.pack(side="right", pady=(2, 0))
+        return slider
 
     def _section(self, parent, title, note, action):
         head = tk.Frame(parent, bg=self.c["bg"], padx=24)
@@ -699,7 +921,8 @@ class Console(tk.Tk):
         words = tk.Frame(head, bg=self.c["bg"])
         words.pack(side="left")
         tk.Label(words, text=title, bg=self.c["bg"], fg=self.c["text"], font=font(12, "bold")).pack(anchor="w")
-        tk.Label(words, text=note, bg=self.c["bg"], fg=self.c["muted"], font=font(9)).pack(anchor="w", pady=(1, 0))
+        if note:
+            tk.Label(words, text=note, bg=self.c["bg"], fg=self.c["muted"], font=font(9)).pack(anchor="w", pady=(1, 0))
         if action:
             button(head, action[0], action[1], self.c, "ghost", background=self.c["bg"]).pack(side="right", pady=(4, 0))
 
@@ -734,29 +957,41 @@ class Console(tk.Tk):
         comes back through `results`. That is what used to make the switch feel stuck for a second.
         """
         self.voice_switch.set(wanted)
+        self.settings.reload()           # every save here starts from the file: the program writes talkers to it
         self.settings["enabled"] = wanted
         self.settings.save()
         self.stamp = self._stamp()
         threading.Thread(target=lambda: self.results.put(
             ("voice", wanted, set_speaking(self.settings["port"], wanted))), daemon=True).start()
 
+    def _save_and_reload(self, key, value):
+        """Write one setting and ask the running program to read settings.json again."""
+        self.settings.reload()
+        self.settings[key] = value
+        self.settings.save()
+        self.stamp = self._stamp()
+        threading.Thread(target=lambda: self.results.put(
+            (key, value, reload_running(self.settings["port"]))), daemon=True).start()
+
+    def set_volume(self, value):
+        self._save_and_reload("volume", value)
+
+    def set_lower_others(self, value):
+        self._save_and_reload("lower_others", value)
+
     def refresh(self):
-        """Everything on screen comes from one read of settings: the toggle, the two voice lines, the provider table."""
+        """Everything on screen comes from one read of settings: the toggle and the voice order table."""
         self.show_speaking()
-
-        primary = self.settings.source()
-        self.primary["value"].configure(text=voice_line(primary) if primary else "\u2014")
-        backup = free_source(self.settings)
-        self.secondary["value"].configure(text=voice_line(backup) if backup else "No voice set up")
-        self.secondary["change"].configure(state="normal" if backup else "disabled")
-
-
         self._provider_table()
 
         self.startup_on.set(startup_enabled())
         self.switch.set(self.startup_on.get())
         self.desktop_on.set(desktop_enabled())
         self.desktop_switch.set(self.desktop_on.get())
+        self.volume_slider.set(self.settings["volume"])
+        self.volume_slider._saved = self.settings["volume"]
+        self.lower_slider.set(self.settings["lower_others"])
+        self.lower_slider._saved = self.settings["lower_others"]
         missing = missing_packages()
         problems = [line for line in self.settings.problems if line]
         if problems or missing:            # the only lines worth a word: something is wrong, or something is missing
@@ -778,52 +1013,149 @@ class Console(tk.Tk):
         extra = self.bottom.winfo_reqheight() if self.bottom.winfo_manager() else 0  # grid_remove() keeps a size
         needed = self.body.winfo_reqheight() + extra + 2
         width = self.winfo_width() if self.winfo_width() > 1 else 1000
-        self.geometry(f"{width}x{max(560, min(needed, self.winfo_screenheight() - 120))}")
+        height = max(560, min(needed, self.winfo_screenheight() - 120))
+        self.geometry(f"{width}x{height}")
+        self.scroller.canvas.configure(height=height - extra)
 
     def _provider_table(self):
+        """The voice order. Rows are placed at fixed positions, so a change of order alone slides them there; anything
+        else about a row draws the table again."""
         rows = provider_rows(self.settings)
-        signature = tuple((entry["id"], entry["label"], model_words(entry),
-                           key_words(entry), entry["id"] == self.settings["primary"]) for entry in rows)
-        if signature == self.provider_signature:
-            return                    # nothing in the table changed, so it is not redrawn (a redraw is a white flash)
-        self.provider_signature = signature
+        signature = sorted((entry["id"], entry["label"], model_words(entry), key_words(entry),
+                            talkback.active_set(entry)["voice"], entry["engine"]) for entry in rows)
+        order = [entry["id"] for entry in rows]
+        if signature == self.provider_signature:   # nothing is drawn again (a redraw is a white flash)
+            for entry in rows:
+                line = self.provider_lines.get(entry["id"], {})
+                if "switch" in line:
+                    line["switch"].set(entry.get("enabled", True))
+            if order != self.provider_order:
+                self.provider_order = order
+                self._arrows()
+                self._slide()
+            return
+        self.provider_signature, self.provider_order = signature, order
+        self._stop_slide()
         for child in self.provider_card.winfo_children():
             child.destroy()
+        self.provider_lines = {}
         if not rows:
             self._empty_row(self.provider_card, "No providers yet. Add one and give it a key.")
             return
-        grid = table(self.provider_card, (("Provider", 4), ("Model", 3), ("Key", 2)), self.c)
-        for number, entry in enumerate(rows):
-            self._provider_row(grid, number + 1, entry)
+        inner = tk.Frame(self.provider_card, bg=self.c["card"], padx=18)
+        inner.pack(fill="x")
+        head = tk.Frame(inner, bg=self.c["card"], height=36)
+        head.pack(fill="x")
+        for name, x, width in self._columns():
+            tk.Label(head, text=name.upper(), bg=self.c["card"], fg=self.c["muted"], font=font(8, "bold"),
+                     anchor="w", padx=0, bd=0).place(x=x, rely=0.6, anchor="w", width=width)
+        self.provider_body = tk.Frame(inner, bg=self.c["card"], height=ORDER_ROW * len(rows))
+        self.provider_body.pack(fill="x", pady=(0, 6))
+        for index, entry in enumerate(rows):
+            self._provider_row(entry, index)
+        self._arrows()
 
-    def _provider_row(self, table, row, entry):
-        """One provider: its name (marked when primary, or the button that makes it so), model, key and Edit.
+    def _columns(self):
+        """(name, left edge, width) of each column of the voice order table."""
+        x = 0
+        for name, width in ORDER_COLUMNS:
+            yield name, x, width
+            x += width
 
-        Only the buttons do anything. The row does not open and does not light up under the pointer, so a mis-click
-        on a table is a mis-click on nothing.
+    def _provider_row(self, entry, index):
+        """One source: its arrows, name, model, key, voice, Change, then Edit (Add key without one). The voice on this
+        PC takes no key and has a switch where the others have Edit.
+
+        Only the buttons and the switch do anything. The row does not open and does not light up under the pointer, so a
+        mis-click on a table is a mis-click on nothing.
         """
-        name = tk.Frame(table, bg=self.c["card"])
-        name.grid(row=row, column=0, sticky="w", padx=(0, 14), pady=6)
-        tk.Label(name, text=entry["label"], bg=self.c["card"], fg=self.c["text"],
-                 font=font(10, "bold")).pack(side="left")
-        if entry["id"] == self.settings["primary"]:
-            tk.Label(name, text="(Primary)", bg=self.c["card"], fg=self.c["accent"],
-                     font=font(9, "bold")).pack(side="left", padx=(8, 0))
-        else:
-            button(name, "Set as primary", lambda entry=entry: self.set_primary(entry), self.c,
-                   "ghost").pack(side="left", padx=(8, 0))
-        tk.Label(table, text=model_words(entry), bg=self.c["card"],
-                 fg=self.c["muted"], font=font(10), anchor="w").grid(row=row, column=1, sticky="w",
-                                                                     padx=(0, 14), pady=11)
-        tk.Label(table, text=key_words(entry), bg=self.c["card"], fg=key_colour(entry, self.c),
-                 font=font(10, "bold"), anchor="w").grid(row=row, column=2, sticky="w", padx=(0, 14), pady=11)
-        button(table, "Edit", lambda entry=entry: self.edit_provider(entry), self.c,
-               "ghost").grid(row=row, column=3, sticky="e", pady=5)
+        row = tk.Frame(self.provider_body, bg=self.c["card"], height=ORDER_ROW)
+        row.place(x=0, y=ORDER_ROW * index, relwidth=1)
+        tk.Frame(row, bg=self.c["line"], height=1).place(x=0, y=0, relwidth=1)    # the line above it, which moves too
+        columns = [(x, width) for _, x, width in self._columns()]
 
-    def set_primary(self, entry):
-        """Make this provider the one every reply is tried with first."""
-        self.settings["primary"] = entry["id"]
-        self.save_and_reload()
+        def put(widget, column, width=None):
+            widget.place(x=columns[column][0], rely=0.5, anchor="w", **({"width": width} if width else {}))
+
+        def words(column, text, colour, weight="normal"):
+            face = tkfont.Font(font=font(10, weight))
+            room = columns[column][1] - 12
+            put(tk.Label(row, text=middle_cut(text, room, face.measure), bg=self.c["card"], fg=colour,
+                         font=font(10, weight), anchor="w", padx=0, bd=0), column, room)
+
+        line = {"row": row, "y": ORDER_ROW * index}
+        holder = tk.Frame(row, bg=self.c["card"])
+        for name, text, step in (("up", "↑", -1), ("down", "↓", 1)):
+            arrow = button(holder, text, lambda step=step, sid=entry["id"]: self.move_provider(sid, step), self.c,
+                           "ghost", disabledforeground=blend(self.c["text"], self.c["card"], 0.28))
+            arrow.configure(font=font(11), padx=8, pady=2, width=1)
+            arrow.pack(side="left")
+            line[name] = arrow
+        holder.place(x=columns[0][0] - 8, rely=0.5, anchor="w")    # the arrow, not its padding, starts the column
+        speaks = talkback.can_speak(entry)
+        words(1, name_words(entry), self.c["text"] if speaks else self.c["muted"], "bold" if speaks else "normal")
+        words(2, model_words(entry), self.c["muted"])
+        words(3, key_words(entry), key_colour(entry, self.c), "bold")
+        words(4, talkback.active_set(entry)["voice"], self.c["text"])
+        put(button(row, "Change", lambda sid=entry["id"]: self.change_voice(self.settings.source(sid)), self.c,
+                   "ghost"), 5)
+        if entry["engine"] in talkback.KEYED:
+            put(button(row, edit_words(entry), lambda sid=entry["id"]: self.edit_provider(self.settings.source(sid)),
+                       self.c, "ghost"), 6)
+        else:
+            line["switch"] = Switch(row, self.c, entry.get("enabled", True),
+                                    lambda on, sid=entry["id"]: self.switch_source(sid, on))
+            line["switch"].place(x=columns[6][0] + 12, rely=0.5, anchor="w")     # under the others' button words
+        self.provider_lines[entry["id"]] = line
+
+    def _arrows(self):
+        """Grey the arrow that leads nowhere: up on the top row, down on the last one."""
+        for index, source_id in enumerate(self.provider_order):
+            line = self.provider_lines[source_id]
+            for name, works in zip(("up", "down"), arrow_states(len(self.provider_order), index)):
+                line[name].configure(state="normal" if works else "disabled", cursor="hand2" if works else "arrow")
+
+    def _stop_slide(self):
+        if self.sliding:
+            self.after_cancel(self.sliding)
+            self.sliding = None
+
+    def _slide(self):
+        """Move every row from where it is now to its place in the order; a click during a slide starts from there."""
+        self._stop_slide()
+        moves = [(self.provider_lines[source_id], self.provider_lines[source_id]["y"], ORDER_ROW * index)
+                 for index, source_id in enumerate(self.provider_order)]
+        began = time.monotonic()
+
+        def step():
+            part = (time.monotonic() - began) / SLIDE_SECONDS
+            for line, start, end in moves:
+                line["y"] = slid(start, end, part)
+                line["row"].place_configure(y=line["y"])
+            self.sliding = self.after(10, step) if part < 1 else None
+
+        step()
+
+    def move_provider(self, source_id, step):
+        """An arrow: write the new order, slide the rows, and tell the running program from beside the window."""
+        if not self.settings.move_source(source_id, step):
+            return
+        self.stamp = self._stamp()
+        if source_id in self.provider_lines:
+            self.provider_lines[source_id]["row"].lift()     # the row that was clicked passes over the other
+        port = self.settings["port"]
+        threading.Thread(target=lambda: self.results.put(("order", step, reload_running(port))), daemon=True).start()
+        self._provider_table()
+
+    def switch_source(self, source_id, on):
+        """The switch of the voice on this PC: write it, show it, and tell the running program from beside."""
+        self.settings.reload()
+        self.settings.source(source_id)["enabled"] = on
+        self.settings.save()
+        self.stamp = self._stamp()
+        port = self.settings["port"]
+        threading.Thread(target=lambda: self.results.put(("order", on, reload_running(port))), daemon=True).start()
+        self._provider_table()
 
     def _empty_row(self, parent, words):
         tk.Label(parent, text=words, bg=self.c["card"], fg=self.c["muted"], font=font(9), padx=18,
@@ -845,14 +1177,8 @@ class Console(tk.Tk):
     def add_provider(self):
         ProviderDialog(self, None).show()
 
-    def change_primary(self):
-        entry = self.settings.source()
-        VoiceDialog(self, entry, secondary=False).show()
-
-    def change_secondary(self):
-        free = free_source(self.settings)
-        if free:
-            VoiceDialog(self, free, secondary=True).show()
+    def change_voice(self, entry):
+        VoiceDialog(self, entry).show()
 
     def change_talkers(self):
         TalkersDialog(self).show()
@@ -896,7 +1222,7 @@ class Console(tk.Tk):
     def install_packages(self):
         requirements = HERE / "requirements.txt"
         if not requirements.is_file():
-            return messagebox.showinfo("Install the packages", "Run: pip install edge-tts pystray Pillow",
+            return messagebox.showinfo("Install the packages", "Run: pip install ptts sounddevice pystray Pillow",
                                        parent=self)
         subprocess.Popen([str(Path(sys.executable).with_name("python.exe")), "-m", "pip", "install",
                           "-r", str(requirements)], creationflags=0x00000010)
@@ -989,12 +1315,11 @@ class ProviderDialog(Dialog):
     VISIBLE_MODELS = 4            # from the fifth model on, the Models table scrolls
 
     def __init__(self, app, entry):
-        super().__init__(app, "Edit provider" if entry else "Add provider", 640 if entry else 580,
-                         None if entry else 700)
+        super().__init__(app, "Edit provider" if entry else "Add provider", 640, None)
         self.entry, self.entries = entry, {}
         self.work = copy.deepcopy(entry) if entry else None
         self.head("Edit provider" if entry else "Add provider",
-                  "Agent Talkback uses these to call the provider's speech endpoint. The key is saved in "
+                  "Agent Talkback uses these to call the provider's speech endpoint. Keys are saved in "
                   "secrets/, never in settings.json or git.")
         self.message_line()
         self.footer([("Cancel", self.destroy, "ghost"),
@@ -1006,19 +1331,127 @@ class ProviderDialog(Dialog):
         self._field(form, "endpoint", "Endpoint", entry.get("base_url", "") if entry else "",
                     "The OpenAI-compatible base URL, such as https://openrouter.ai/api/v1")
         if entry:
-            self._field(form, "key", "API key", "", "Leave blank to keep the saved key.", masked=True)
+            self._keys(form)
             self._models(form)
         else:
             self._field(form, "model", "Model", "",
                         "The speech model id at that endpoint, such as heygen/heygen-voice-1-turbo:free")
-            self._field(form, "voice", "Voice", "",
-                        "A voice id this model accepts. Change, next to Primary voice, lists the ones set up.")
+            self.panel = VoicePanel(form, self, 174)
+            self.panel.pack(fill="x", pady=(0, 8))
             self._field(form, "key", "API key", "", "Paste it once. It is saved in secrets/ and never shown again.",
                         masked=True)
             self._field(form, "limit", "Max characters per request", "",
                         "Optional. For a model that refuses long text. Groq's limit is 200.")
+            self.loaded, self.later = None, None
+            for field in ("endpoint", "model"):
+                for event in ("<KeyRelease>", "<FocusOut>"):
+                    self.entries[field].bind(event, self.model_typed)
+            self.load_voices()
         self.bind("<Return>", lambda event: self.save())
         self.entries["name"].focus_set()
+
+    def model_typed(self, event=None):
+        """Add provider: read the model's voices once the typing pauses."""
+        if self.later:
+            self.after_cancel(self.later)
+        self.later = self.after(TYPING_PAUSE, self.load_voices)
+
+    def load_voices(self):
+        self.later = None
+        endpoint, model = self.text("endpoint"), self.text("model")
+        if (endpoint, model) == self.loaded:
+            return
+        self.loaded = (endpoint, model)
+        if not (model and endpoint.startswith(("https://", "http://"))):
+            return self.panel.clear("Enter the endpoint and the model to see its voices.")
+        entry = {"id": "new-provider", "engine": "openai", "base_url": endpoint.rstrip("/"), "key": ""}
+        self.panel.load(entry, {"name": "Default", "model": model, "voice": "", "voices": []}, self.new_key)
+
+    def new_key(self):
+        """The key as typed in Add provider, for Test."""
+        key = self.text("key")
+        return [(1, key)] if key and talkback._fits_a_header(key) else []
+
+    def chosen_voice(self):
+        """Add provider's (voice, voices); ValueError says what is missing."""
+        if (self.text("endpoint"), self.text("model")) != self.loaded:
+            self.load_voices()
+        return self.panel.choice()
+
+    def _keys(self, parent):
+        """The API keys: one masked field each, Add key, and the note on terms once there is more than one."""
+        tk.Label(parent, text="API keys", bg=self.c["bg"], fg=self.c["text"], font=font(9, "bold")).pack(anchor="w",
+                                                                                                       pady=(0, 3))
+        self.key_list = tk.Frame(parent, bg=self.c["bg"])      # shortcut: no scroll, fine for a handful of keys
+        self.key_list.pack(fill="x")
+        under = tk.Frame(parent, bg=self.c["bg"])
+        under.pack(fill="x")
+        tk.Label(under, text="A saved key shows as dots. Type over it to replace it.", bg=self.c["bg"],
+                 fg=self.c["muted"], font=font(8)).pack(side="left")
+        button(under, "+  Add key", lambda: self.add_key(None), self.c, "ghost",
+               background=self.c["bg"]).pack(side="right")
+        holder = tk.Frame(parent, bg=self.c["bg"])
+        holder.pack(fill="x", pady=(0, 6))
+        tk.Frame(holder, bg=self.c["bg"], height=1).pack()      # keeps the holder's height right once the note goes
+        self.terms = tk.Label(holder, text=TERMS_NOTE, bg=self.c["bg"], fg=self.c["warn"], font=font(9))
+        self.key_rows = []
+        for number in key_slots(self.entry):
+            self.add_key(number)
+
+    def add_key(self, number):
+        """One key row; `number` is the saved key's, or None for a new one."""
+        row = tk.Frame(self.key_list, bg=self.c["bg"])
+        row.pack(fill="x", pady=(0, 6))
+        name = tk.Label(row, bg=self.c["bg"], fg=self.c["muted"], font=font(9), width=6, anchor="w")
+        name.pack(side="left")
+        box = entry_box(row, self.c, show="•")
+        line = {"number": number, "row": row, "name": name, "box": box, "dots": False}
+        line["remove"] = button(row, "Remove", lambda: self.remove_key(line), self.c, "ghost",
+                                background=self.c["bg"])
+
+        def dots(event=None):            # a saved key's field holds stand-in dots until someone types in it
+            if line["number"] is not None and not box.get():
+                box.insert(0, SAVED_KEY)
+                line["dots"] = True
+
+        def clear(event=None):
+            if line["dots"]:
+                box.delete(0, "end")
+                line["dots"] = False
+
+        box.bind("<FocusIn>", clear)
+        box.bind("<FocusOut>", dots)
+        dots()
+        box.pack(side="left", fill="x", expand=True, ipady=ENTRY_PAD)
+        self.key_rows.append(line)
+        self.label_keys()
+        if number is None and len(self.key_rows) > 1:
+            box.focus_set()
+
+    def remove_key(self, line):
+        """Drop a row; its key goes when Save is pressed."""
+        line["row"].destroy()
+        self.key_rows.remove(line)
+        self.label_keys()
+
+    def label_keys(self):
+        """Number the rows, offer Remove while more than one is left, and show the note on terms."""
+        several = len(self.key_rows) > 1
+        for place, line in enumerate(self.key_rows, start=1):
+            line["name"].configure(text=f"Key {place}")
+            if several:
+                line["remove"].pack(side="right", padx=(6, 0), before=line["box"])
+            else:
+                line["remove"].pack_forget()
+        if several:
+            self.terms.pack(anchor="w")
+        else:
+            self.terms.pack_forget()
+        self.refit()
+
+    def typed_keys(self):
+        """The key rows as save_keys() takes them: a field still showing dots was not typed in."""
+        return [(line["number"], "" if line["dots"] else line["box"].get().strip()) for line in self.key_rows]
 
     def _models(self, parent):
         """The Models part: a head with + Add model on its right, the table, and the line that says when it saves."""
@@ -1034,10 +1467,11 @@ class ProviderDialog(Dialog):
         self.draw_models()
 
     def draw_models(self):
-        """One row per model of the working copy, in its order: number, model, voice, (Primary), Edit, Remove."""
+        """One row per model of the working copy, in its order, the one in use first: number, model, voice, Edit,
+        Remove."""
         for child in self.models_card.winfo_children():
             child.destroy()
-        sets, in_use = self.work["sets"], talkback.active_set(self.work)["name"]
+        sets = self.work["sets"]
         holder = self.models_card
         if len(sets) > self.VISIBLE_MODELS:
             scroll = Scroll(self.models_card, self.c, height=44 * self.VISIBLE_MODELS + 40)
@@ -1049,13 +1483,10 @@ class ProviderDialog(Dialog):
                      anchor="w").grid(row=row, column=0, sticky="w", padx=(0, 14), pady=9)
             tk.Label(grid, text=voice_set.get("model") or "—", bg=self.c["card"], fg=self.c["text"],
                      font=font(10), anchor="w").grid(row=row, column=1, sticky="w", padx=(0, 14))
-            tk.Label(grid, text=talkback.voice_name(voice_set["voice"]), bg=self.c["card"], fg=self.c["text"],
+            tk.Label(grid, text=voice_set["voice"], bg=self.c["card"], fg=self.c["text"],
                      font=font(10), anchor="w").grid(row=row, column=2, sticky="w", padx=(0, 14))
-            if voice_set["name"] == in_use:
-                tk.Label(grid, text="(Primary)", bg=self.c["card"], fg=self.c["accent"],
-                         font=font(9, "bold")).grid(row=row, column=3, sticky="w", padx=(0, 8))
             actions = tk.Frame(grid, bg=self.c["card"])
-            actions.grid(row=row, column=4, sticky="e", pady=3)
+            actions.grid(row=row, column=3, sticky="e", pady=3)
             button(actions, "Edit", lambda name=voice_set["name"]: self.open_model(name), self.c,
                    "ghost").pack(side="left")
             if len(sets) > 1:
@@ -1076,11 +1507,15 @@ class ProviderDialog(Dialog):
         self.draw_models()
 
     def save(self):
-        name, endpoint, key = self.text("name"), self.text("endpoint"), self.text("key")
+        name, endpoint = self.text("name"), self.text("endpoint")
+        key = "" if self.entry else self.text("key")      # Edit provider has key rows: typed_keys()
         if not name:
             return self.message("Enter a name for the provider.", bad=True)
         if not endpoint.startswith(("https://", "http://")):
             return self.message("The endpoint must start with https:// or http://.", bad=True)
+        if not self.entry and len(self.app.settings["sources"]) >= talkback.MAX_SOURCES:
+            return self.message(f"Talkback holds {talkback.MAX_SOURCES} providers at most. Raise MAX_SOURCES in "
+                                "talkback.py to add more.", bad=True)
         if self.entry:
             spec = copy.deepcopy(self.work)
         else:
@@ -1091,35 +1526,41 @@ class ProviderDialog(Dialog):
         clean, problems = talkback.clean_source(spec)
         if clean is None:
             return self.message(problems[0] if problems else "That provider cannot be used.", bad=True)
-        if key:
-            try:
+        had_key = bool(self.entry) and bool(talkback.keys_of(self.entry))
+        try:
+            if self.entry:
+                talkback.save_keys(clean, self.typed_keys())
+            elif key:
                 talkback.save_secret(clean["id"], key)
-            except (OSError, ValueError) as error:
-                return self.message(str(error), bad=True)
-            clean["key"] = f"file:secrets/{clean['id']}.local"
+                clean["key"] = f"file:secrets/{clean['id']}.local"
+        except (OSError, ValueError) as error:
+            return self.message(str(error), bad=True)
+        self.app.settings.reload()      # as late as can be: only this provider is the dialog's to write
         sources = self.app.settings["sources"]
-        if self.entry:
+        first_key = not had_key and bool(talkback.keys_of(clean))
+        if self.entry and not first_key:
             sources[[entry["id"] for entry in sources].index(clean["id"])] = clean
-        else:
-            sources.append(clean)
-            if talkback.can_speak(clean):
-                self.app.settings["primary"] = clean["id"]
+        else:                       # new, or heard for the first time: whoever adds a key wants that voice
+            others = [entry for entry in sources if entry["id"] != clean["id"]]
+            sources[:] = with_new(others, clean, talkback.can_speak(clean))
         self.app.save_and_reload()
         self.destroy()
 
     def _new_spec(self, name):
         """Add provider: the new source with its first model, or None after saying what is missing."""
-        model, voice, limit = self.text("model"), self.text("voice"), self.text("limit")
+        model, limit = self.text("model"), self.text("limit")
         if not model:
             return self.message("Enter a model id this provider accepts.", bad=True)
-        if not voice:
-            return self.message("Enter a voice id.", bad=True)
+        try:
+            voice, voices = self.chosen_voice()
+        except ValueError as missing:
+            return self.message(str(missing), bad=True)
         if limit and not (limit.isdigit() and int(limit) >= 40):
             return self.message("Max characters is a whole number, 40 or more, or blank.", bad=True)
-        voice_set = {"name": "Default", "model": model, "voice": voice, "voices": [voice]}
+        voice_set = {"name": "Default", "model": model, "voice": voice, "voices": voices or [voice]}
         if limit:
             voice_set["request_limit"] = int(limit)
-        source_id = new_id(name, {entry["id"] for entry in self.app.settings["sources"]})
+        source_id = new_id(name, {entry["id"] for entry in self.app.settings["sources"]} | talkback.ids_with_keys())
         return {"id": source_id, "engine": "openai", "set": "Default", "sets": [voice_set]}
 
 
@@ -1129,9 +1570,9 @@ class ModelDialog(Dialog):
     def __init__(self, owner, name=None):
         voice_set = next((item for item in owner.work["sets"] if item["name"] == name), None)
         title = "Edit model" if voice_set else "Add model"
-        super().__init__(owner.app, title, 520, None, over=owner)
+        super().__init__(owner.app, title, 640, None, over=owner)
         self.owner, self.name, self.entries = owner, name, {}
-        voice_set = voice_set or {}
+        self.voice_set = voice_set or {}
         label = owner.work["label"]
         self.head(title, f"A voice model for {label}, on the same endpoint and key." if voice_set else
                   f"Another voice model for {label}, on the same endpoint and key.")
@@ -1139,22 +1580,54 @@ class ModelDialog(Dialog):
         self.footer([("Cancel", self.destroy, "ghost"), ("Save" if voice_set else "Add model", self.save, "accent")])
         form = tk.Frame(self, bg=self.c["bg"], padx=22)
         form.pack(fill="both", expand=True, pady=(0, 6))
-        self._field(form, "model", "Model", voice_set.get("model", ""),
+        self._field(form, "model", "Model", self.voice_set.get("model", ""),
                     f"The speech model id at {label}, such as fish-audio/s2.1-pro-free:free")
-        self._field(form, "voice", "Voice", voice_set.get("voice", ""), "A voice id this model accepts.")
-        self._field(form, "limit", "Max characters per request", str(voice_set.get("request_limit") or ""),
+        self.panel = VoicePanel(form, self, 220)
+        self.panel.pack(fill="x", pady=(0, 8))
+        self._field(form, "limit", "Max characters per request", str(self.voice_set.get("request_limit") or ""),
                     "Optional. For a model that refuses long text. Groq's limit is 200.")
+        self.loaded, self.later = None, None
+        for event in ("<KeyRelease>", "<FocusOut>"):
+            self.entries["model"].bind(event, self.model_typed)
         self.bind("<Return>", lambda event: self.save())
         self.entries["model"].focus_set()
+        self.load_voices()
+
+    def model_typed(self, event=None):
+        """Read the new model's voices once the typing pauses."""
+        if self.later:
+            self.after_cancel(self.later)
+        self.later = self.after(TYPING_PAUSE, self.load_voices)
+
+    def load_voices(self):
+        self.later = None
+        model = self.text("model")
+        if model == self.loaded:
+            return
+        self.loaded = model
+        if not model:
+            return self.panel.clear("Enter the model id to see its voices.")
+        spec = self.voice_set if model == self.voice_set.get("model") else {
+            "name": set_name_for(model), "model": model, "voice": "", "voices": [],
+            "format": talkback.active_set(self.owner.work).get("format")}
+        self.panel.load(self.owner.work, spec, lambda: talkback.keys_of(self.owner.work))
 
     def save(self):
         limit = self.text("limit")
         if limit and not (limit.isdigit() and int(limit) >= 40):
             return self.message("Max characters is a whole number, 40 or more, or blank.", bad=True)
+        if not self.text("model"):
+            return self.message("Enter a model id this provider accepts.", bad=True)
+        if self.text("model") != self.loaded:             # Enter before the pause: that model's voices come first
+            return self.load_voices()
+        try:
+            voice, voices = self.panel.choice()
+        except ValueError as missing:
+            return self.message(str(missing), bad=True)
         if self.name:
-            clean, problem = edited_model(self.owner.work, self.name, self.text("model"), self.text("voice"), limit)
+            clean, problem = edited_model(self.owner.work, self.name, self.text("model"), voice, limit, voices)
         else:
-            clean, problem = with_model(self.owner.work, self.text("model"), self.text("voice"), limit)
+            clean, problem = with_model(self.owner.work, self.text("model"), voice, limit, voices)
         if clean is None:
             return self.message(problem, bad=True)
         self.owner.work = clean
@@ -1162,111 +1635,124 @@ class ModelDialog(Dialog):
         self.destroy()
 
 
-class VoiceDialog(Dialog):
-    """The list behind Change: the voices of one model as tiles, with Test under each. A click picks it."""
+class VoicePanel(tk.Frame):
+    """A model's voices, the one place a voice is chosen. Where Talkback can get a list, it is a grid of tiles and
+    nothing is typed; where it cannot, one voice id is typed and it is the model's only voice. Test is on both.
 
-    def __init__(self, app, entry, secondary):
-        super().__init__(app, "Backup voice" if secondary else "Primary voice", 700, 620)
-        self.entry, self.secondary, self.rows = entry, secondary, []
-        self.current = self._current()
-        self.pending = None
-        self.mark = "Backup" if secondary else "Primary"
-        self.head("Backup voice" if secondary else "Primary voice",
-                  "Microsoft Edge's voices speak when the primary voice fails. They are free and need no key." if secondary else
-                  "Choose your primary voice below.")
-        self.filter_box = None
-        if secondary:
-            holder = tk.Frame(self, bg=self.c["bg"], padx=22)
-            holder.pack(fill="x")
-            self.query = tk.StringVar()
-            box = entry_box(holder, self.c, textvariable=self.query)
-            box.pack(fill="x", ipady=ENTRY_PAD)
-            box.bind("<KeyRelease>", self.filter_later)
-            tk.Label(holder, text="Type to filter: a name, or a language such as en-GB.", bg=self.c["bg"],
-                     fg=self.c["muted"], font=font(8)).pack(anchor="w", pady=(4, 8))
-            self.filter_box = box
-        self.tab = talkback.active_set(entry)["name"]      # the list opens on the model in use
-        self.tab_bar = None
-        if not secondary and len(entry["sets"]) > 1:
-            holder = tk.Frame(self, bg=self.c["bg"], padx=22)
-            holder.pack(fill="x", pady=(0, 10))
-            self.tab_bar = tk.Frame(holder, bg=self.c["bg"])
-            self.tab_bar.pack(anchor="w")
-            self.tab_model = tk.Label(holder, text="", bg=self.c["bg"], fg=self.c["muted"], font=font(9))
-            self.tab_model.pack(anchor="w", pady=(2, 0))
-        self.footer([("Done", self.destroy, "accent")], note_label=True)
-        self.voice_list = Scroll(self, self.c, height=self.height - (190 if secondary else
-                                                                     210 if self.tab_bar else 150))
-        self.voice_list.pack(fill="both", expand=True, padx=22)
-        self._fill()
-        if secondary:
-            # The Edge list comes over the network: fetch it beside the window, then read it here.
-            self.fetched = queue.Queue()
-            threading.Thread(target=lambda: self.fetched.put(edge_voices()), daemon=True).start()
-            self.after(300, self._poll_edge)
+    A dialog calls `load()` for a model and `choice()` when it saves; `on_pick` is told of a choice as it is made.
+    """
 
-    def _current(self):
-        voice_set = talkback.active_set(self.entry)
-        return voice_set["name"], voice_set["voice"]
+    def __init__(self, parent, dialog, height, on_pick=None):
+        super().__init__(parent, bg=dialog.c["bg"])
+        self.dialog, self.c, self.on_pick = dialog, dialog.c, on_pick
+        self.state, self.kind, self.entry, self.voice_set = "empty", "", None, {}
+        self.rows, self.saved, self.listed, self.picked = [], [], None, ""
+        self.keys = lambda: []
+        self.token, self.pending, self.timer = 0, None, None
+        self.news = queue.Queue()                      # what the fetch and Test threads hand back
+        self.waiting_for = 0
+        self.stop = threading.Event()                  # ends the test line that is playing
+        self.line = tk.Frame(self, bg=self.c["bg"])
+        self.line.pack(fill="x")
+        self.status = tk.Label(self.line, text="", bg=self.c["bg"], fg=self.c["muted"], font=font(9), anchor="w")
+        self.status.pack(side="left", pady=4)
+        self.retry = button(self.line, "Retry", self.again, self.c, "ghost", background=self.c["bg"])
+        self.search = tk.Frame(self, bg=self.c["bg"])
+        self.query = tk.StringVar()
+        self.filter_box = entry_box(self.search, self.c, textvariable=self.query)
+        self.filter_box.pack(fill="x", ipady=ENTRY_PAD)
+        self.filter_box.bind("<KeyRelease>", self.filter_later)
+        self.filter_hint = tk.Label(self.search, text="", bg=self.c["bg"], fg=self.c["muted"], font=font(8))
+        self.filter_hint.pack(anchor="w", pady=(4, 8))
+        self.grid_list = Scroll(self, self.c, height=height)
+        self.typed = tk.Frame(self, bg=self.c["bg"])
+        tk.Label(self.typed, text="Voice id", bg=self.c["bg"], fg=self.c["text"], font=font(9, "bold")).pack(
+            anchor="w", pady=(0, 3))
+        row = tk.Frame(self.typed, bg=self.c["bg"])
+        row.pack(fill="x")
+        if on_pick:
+            button(row, "Save", self.save_typed, self.c, "accent", background=self.c["bg"]).pack(side="right")
+        button(row, "▶  Test", lambda: self.test(self.box.get().strip()), self.c, "ghost",
+               background=self.c["bg"]).pack(side="right", padx=(8, 0))
+        self.box = entry_box(row, self.c)
+        self.box.pack(side="left", fill="x", expand=True, ipady=ENTRY_PAD)
+        if on_pick:
+            self.box.bind("<Return>", lambda event: self.save_typed())
+        tk.Label(self.typed, text="This model lists no voices. Enter one voice id: it is the model's only voice.",
+                 bg=self.c["bg"], fg=self.c["muted"], font=font(8)).pack(anchor="w", pady=(2, 8))
+        self.bind("<Destroy>", self.closed)
 
-    def set_name(self):
-        return talkback.active_set(self.entry)["name"]
+    def load(self, entry, voice_set, keys, ticked=None):
+        """Show the voices of this model. `voice_set` is {name, model, voice, voices} as saved, or with no voice for a
+        model not chosen from yet; `keys` gives the provider's keys when asked; `ticked` is the voice to mark."""
+        self.token += 1
+        self.entry, self.voice_set, self.keys = entry, voice_set, keys
+        self.kind = voice_kind(entry, voice_set.get("model") or "")
+        voice = voice_set.get("voice") or ""
+        self.saved = saved_voices(voice_set)
+        self.picked = voice if ticked is None else ticked
+        self.listed = None
+        self.query.set("")
+        self.box.delete(0, "end")
+        self.box.insert(0, voice)
+        if self.kind == "typed":
+            return self.show("typed", [], "")
+        if self.kind == "fixed":
+            self.listed = shipped_voices(entry, voice_set.get("model") or "")
+            return self.show("list", list(dict.fromkeys([*self.listed, *self.saved])), "")
+        self.show("loading", [], "Getting the voice list...")
+        saved, token = self.saved, self.token
+        key = next((value for _, value in keys()), "")
+        model = voice_set.get("model") or ""
 
-    def _fill(self):
-        self.rows = voice_rows(self.entry, self.tab)   # in settings' order: the voice in use is marked, never moved
-        self.render()
+        def work():
+            try:
+                found = fetch_voices(entry, model, key)
+                self.news.put(("list", token, found, saved, ""))
+            except Exception as error:
+                talkback.log(f"console: no voice list from {entry['id']} ({talkback._error_name(error)})")
+                why = str(error) if isinstance(error, talkback.TalkbackError) else \
+                    LIST_FAILED if saved else NO_LIST
+                self.news.put(("list", token, None, saved, why))
+        self.wait_for(work)
 
-    def show_tab(self, set_name):
-        self.tab = set_name
-        self._fill()
+    def clear(self, words):
+        """No model to list yet."""
+        self.token += 1
+        self.show("empty", [], words)
 
-    def _tabs(self):
-        """Model 1, Model 2 ...: the shown one in bold and underlined, the one in use followed by '(Primary)'."""
-        for child in self.tab_bar.winfo_children():
-            child.destroy()
-        for tab in model_tabs(self.entry):
-            shown = tab["set"] == self.tab
-            pick = (lambda event=None, name=tab["set"]: self.show_tab(name))
-            item = tk.Frame(self.tab_bar, bg=self.c["bg"])
-            item.pack(side="left", padx=(0, 22))
-            label = button(item, tab["label"], pick, self.c, "ghost" if shown else "quiet", background=self.c["bg"])
-            label.configure(font=font(10, "bold underline" if shown else "normal"), padx=0, pady=2)
-            label.pack(side="left")
-            if tab["in_use"]:
-                mark = tk.Label(item, text="(Primary)", bg=self.c["bg"], fg=self.c["accent"], font=font(8, "bold"),
-                                cursor="hand2")
-                mark.pack(side="left", padx=(5, 0))
-                mark.bind("<Button-1>", pick)
-            if shown:
-                self.tab_model.configure(text=tab["model"])
+    def again(self):
+        self.load(self.entry, self.voice_set, self.keys, self.picked)
 
-    def _poll_edge(self):
-        try:
-            voices = self.fetched.get_nowait()
-        except queue.Empty:
-            return self.after(300, self._poll_edge)
-        if voices:
-            self._add_edge(voices)
+    def arrived(self, found, saved, why):
+        """The provider answered (or could not be asked): the grid, the one box, or the saved voices and Retry."""
+        if why:
+            return self.show("failed", saved, why)
+        if found is None:
+            return self.show("typed", [], "")
+        self.listed = found
+        self.show("list", found, "")
+
+    def show(self, state, rows, words):
+        self.state, self.rows = state, rows
+        self.status.configure(text=words, fg=self.c["bad"] if state == "failed" else self.c["muted"])
+        if state == "failed":
+            self.retry.pack(side="right")
         else:
-            self.message("Could not get Microsoft's voice list. Showing the voices in your settings.", bad=True)
-
-    def _add_edge(self, voices):
-        """Every English Edge voice, alphabetically, with a configured one merged in where it sorts.
-
-        Only the en- ones: the full catalogue is 322 voices across every language, and the others only get in the way
-        of the one thing this window does. The voice in use is marked where it sits, not lifted to the top.
-        """
-        notes = {name: f"{locale} \u00b7 {gender.lower()}"
-                 for name, locale, gender in voices if locale.lower().startswith("en")}
-        rows = [{"set": self.set_name(), "voice": name, "note": notes[name]} for name in sorted(notes)]
-        known = {row["voice"] for row in rows}
-        for row in self.rows:              # a voice already in settings is part of the list, wherever it sorts
-            row["note"] = notes.get(row["voice"], row["note"])
-            if row["voice"] not in known:
-                rows.append(row)
-        rows.sort(key=lambda row: row["voice"])
-        self.rows = rows
-        self.render()
+            self.retry.pack_forget()
+        for part in (self.line, self.search, self.grid_list, self.typed):
+            part.pack_forget()
+        if state != "typed":                  # the one box has nothing to say above it
+            self.line.pack(fill="x")
+        if state == "typed":
+            self.typed.pack(fill="x")
+        elif state != "empty":
+            if len(rows) >= FILTER_FROM:
+                self.filter_hint.configure(text="Type to filter the voices.")
+                self.search.pack(fill="x")
+            self.grid_list.pack(fill="both", expand=True)
+            self.render()
+        self.dialog.refit()
 
     def filter_later(self, event=None):
         if self.pending:
@@ -1275,34 +1761,32 @@ class VoiceDialog(Dialog):
 
     def render(self):
         self.pending = None
-        query = (self.query.get().strip().lower() if self.filter_box else "")
-        rows = [row for row in self.rows if query in (row["voice"] + " " + row["note"]).lower()]
-        if self.tab_bar:
-            self._tabs()
-        self.voice_list.clear()
-        if not rows:
-            tk.Label(self.voice_list.body, text="No voice matches that.", bg=self.c["card"],
-                     fg=self.c["muted"], font=font(9), padx=14, pady=16).grid(row=0, column=0, sticky="w")
-            return
+        query = self.query.get().strip().lower()
+        rows = [voice for voice in self.rows if query in voice.lower()]
+        self.grid_list.clear()
         for column in range(TILES_ACROSS):
-            self.voice_list.body.grid_columnconfigure(column, weight=1, uniform="tile")
-        for place, row in enumerate(rows[:MAX_LISTED]):
-            self._tile(row, place)
+            self.grid_list.body.grid_columnconfigure(column, weight=1, uniform="tile")
+        if not rows and self.state == "list":
+            tk.Label(self.grid_list.body, text="No voice matches that.", bg=self.c["card"], fg=self.c["muted"],
+                     font=font(9), padx=14, pady=16).grid(row=0, column=0, sticky="w")
+        for place, voice in enumerate(rows[:MAX_LISTED]):
+            self._tile(voice, place)
         if len(rows) > MAX_LISTED:
-            tk.Label(self.voice_list.body, text=f"{len(rows) - MAX_LISTED} more. Type in the filter to narrow the list.",
+            tk.Label(self.grid_list.body, text=f"{len(rows) - MAX_LISTED} more. Type in the filter to narrow the list.",
                      bg=self.c["card"], fg=self.c["muted"], font=font(8), pady=10).grid(
                          row=MAX_LISTED // TILES_ACROSS + 1, column=0, columnspan=TILES_ACROSS, sticky="w")
-        self.message(f"{len(rows)} voices.")
+        if self.state == "list":
+            self.status.configure(text=f"{len(rows)} voice{'' if len(rows) == 1 else 's'}.")
 
-    def _tile(self, row, place):
+    def _tile(self, voice, place):
         """One voice as a tile, three to a line: one outlined box in two parts, the voice above and Test below.
 
         The upper part picks the voice; the strip under the dividing line only tests it. Both are inside one outline,
         so a Test plainly belongs to its voice, and each part lights up on its own under the pointer, so it is clear
         which of the two a click will do. The voice in use has the accent outline, the soft tint and a tick.
         """
-        chosen = (row["set"], row["voice"]) == self.current
-        cell = tk.Frame(self.voice_list.body, bg=self.c["card"])
+        chosen = voice == self.picked
+        cell = tk.Frame(self.grid_list.body, bg=self.c["card"])
         line, column = divmod(place, TILES_ACROSS)
         cell.grid(row=line, column=column, sticky="nsew", padx=(10 if column == 0 else 0, 10),
                   pady=(10 if line == 0 else 0, 10))
@@ -1314,22 +1798,19 @@ class VoiceDialog(Dialog):
         pick.pack(fill="x")
         top = tk.Frame(pick, bg=resting)
         top.pack(fill="x")
-        name = tk.Label(top, text=talkback.voice_name(row["voice"]), bg=resting,
+        face = tkfont.Font(font=font(10, "bold"))
+        name = tk.Label(top, text=middle_cut(voice, TILE_NAME_WIDTH, face.measure), bg=resting,
                         fg=self.c["accent"] if chosen else self.c["text"], font=font(10, "bold"), anchor="w")
         name.pack(side="left")
         parts = [pick, top, name]
         if chosen:
-            tick = tk.Label(top, text="\u2713", bg=resting, fg=self.c["accent"], font=font(10, "bold"))
+            tick = tk.Label(top, text="✓", bg=resting, fg=self.c["accent"], font=font(10, "bold"))
             tick.pack(side="right")
             parts.append(tick)
-        if row["note"] != row["set"]:          # a model's own name is already on its tab; a language is worth a line
-            note = tk.Label(pick, text=row["note"], bg=resting, fg=self.c["muted"], font=font(8), anchor="w")
-            note.pack(anchor="w")
-            parts.append(note)
-        test = tk.Label(box, text="\u25B6  Test", bg=self.c["card"], fg=self.c["muted"], font=font(8), anchor="w",
+        test = tk.Label(box, text="▶  Test", bg=self.c["card"], fg=self.c["muted"], font=font(8), anchor="w",
                         padx=12, pady=5, cursor="hand2")
         test.pack(fill="x", pady=(1, 0))       # the gap shows the box's own colour: the line between the two parts
-        test.bind("<Button-1>", lambda event, row=row: self.test(row))
+        test.bind("<Button-1>", lambda event: self.test(voice))
         test.bind("<Enter>", lambda event: test.configure(bg=self.c["hover"], fg=self.c["text"]))
         test.bind("<Leave>", lambda event: test.configure(bg=self.c["card"], fg=self.c["muted"]))
 
@@ -1340,29 +1821,162 @@ class VoiceDialog(Dialog):
 
         for widget in parts:
             widget.configure(cursor="hand2")
-            widget.bind("<Button-1>", lambda event, row=row: self.choose(row))
+            widget.bind("<Button-1>", lambda event: self.pick(voice))
             widget.bind("<Enter>", lambda event: tint(True))
             widget.bind("<Leave>", lambda event: tint(False))
 
-    def choose(self, row):
-        if self.secondary:
-            self.app.settings.set_voice(self.entry["id"], row["set"], row["voice"])
+    def pick(self, voice):
+        self.picked = voice
+        if self.on_pick:
+            self.on_pick(voice)
         else:
-            self.app.settings.pick_voice(self.entry["id"], row["set"], row["voice"])
-        self.app.save_and_reload()
-        self.current = (row["set"], row["voice"])
-        self.render()
+            self.render()
 
-    def test(self, row):
-        """Speak the test line in that voice alone, without making it the one that speaks."""
-        if not talkback.can_speak(self.entry):
-            return self.message("Add a key for this provider first.", bad=True)
-        if speaking(self.app.settings["port"]) is False:
-            return self.message("Speaking is off. Click the tray icon to switch it on.", bad=True)
-        if not send.deliver(test_words(row["voice"]), "console", self.app.settings["port"],
-                            only=self.entry["id"], set_name=row["set"], voice=row["voice"]):
-            return self.message("Agent Talkback is not running. Start it with pythonw talkback.py.", bad=True)
-        self.message(f"Testing in {talkback.voice_name(row['voice'])}.")
+    def save_typed(self):
+        voice = self.box.get().strip()
+        if not voice:
+            return self.dialog.message("Enter a voice id.", bad=True)
+        self.pick(voice)
+        self.dialog.message("Saved.")
+
+    def choice(self):
+        """(voice, what the model offers from now on, or None to leave that as saved). ValueError says what is
+        missing."""
+        if self.state == "empty":
+            raise ValueError("Enter the model id.")
+        if self.state == "loading":
+            raise ValueError("The voice list is still loading.")
+        if self.state == "typed":
+            voice = self.box.get().strip()
+            if not voice:
+                raise ValueError("Enter a voice id.")
+            return voice, [voice]
+        if not self.picked or self.picked not in self.rows:
+            raise ValueError("Pick a voice.")
+        return self.picked, self.voices_with(self.picked)
+
+    def voices_with(self, voice):
+        """What the model offers once `voice` is chosen, or None when nothing was learnt about its list."""
+        if self.state == "typed":
+            return [voice]
+        if self.listed is None:
+            return None
+        return kept_voices(self.kind, self.saved, self.listed, voice)
+
+    def test(self, voice):
+        """Speak the test line in that voice alone, without choosing it, and say so if it did not speak."""
+        if not voice:
+            return self.dialog.message("Enter a voice id.", bad=True)
+        keys = self.keys()
+        if self.entry["engine"] in talkback.KEYED and not keys:
+            return self.dialog.message("Add a key for this provider first.", bad=True)
+        if speaking(self.dialog.app.settings["port"]) is False:
+            return self.dialog.message("Speaking is off. Click the tray icon to switch it on.", bad=True)
+        self.stop.set()                              # a test still playing gives way to this one
+        self.stop = stop = threading.Event()
+        entry, voice_set, volume = copy.deepcopy(self.entry), dict(self.voice_set), self.dialog.app.settings["volume"]
+        voice_set["name"] = voice_set.get("name") or "test"
+        self.dialog.message(f"Testing in {voice}.")
+        self.wait_for(lambda: self.news.put(("test", try_voice(entry, voice_set, voice, keys, volume, stop), stop)))
+
+    def wait_for(self, work):
+        """Run `work` beside the window, and read what it puts in `news` from here: Tk is only touched on this
+        thread."""
+        self.waiting_for += 1
+        threading.Thread(target=work, daemon=True).start()
+        if self.timer is None:
+            self.timer = self.after(100, self.drain)
+
+    def drain(self):
+        self.timer = None
+        while True:
+            try:
+                news = self.news.get_nowait()
+            except queue.Empty:
+                break
+            self.waiting_for -= 1
+            if news[0] == "list" and news[1] == self.token:           # an older model's list is of no use now
+                self.arrived(*news[2:])
+            elif news[0] == "test" and news[1] and not news[2].is_set():
+                self.dialog.message(news[1], bad=True)
+        if self.waiting_for > 0 and self.timer is None:
+            self.timer = self.after(100, self.drain)
+
+    def closed(self, event):
+        if event.widget is self:
+            self.stop.set()
+            for timer in (self.timer, self.pending):
+                if timer:
+                    self.after_cancel(timer)
+            self.timer = self.pending = None
+
+
+class VoiceDialog(Dialog):
+    """The list behind Change: the voices of one model. Picking one saves it."""
+
+    def __init__(self, app, entry):
+        title = f"Voice for {entry['label']}"
+        super().__init__(app, title, 700, 620)
+        self.entry = entry
+        self.head(title, "These voices run on your PC: they need no key, and your words stay on it."
+                  if entry["engine"] == "local" else "Choose the voice this provider speaks in.")
+        self.tab = talkback.active_set(entry)["name"]      # the list opens on the model in use
+        self.tab_bar = None
+        if len(entry["sets"]) > 1:
+            holder = tk.Frame(self, bg=self.c["bg"], padx=22)
+            holder.pack(fill="x", pady=(0, 10))
+            self.tab_bar = tk.Frame(holder, bg=self.c["bg"])
+            self.tab_bar.pack(anchor="w")
+            self.tab_model = tk.Label(holder, text="", bg=self.c["bg"], fg=self.c["muted"], font=font(9))
+            self.tab_model.pack(anchor="w", pady=(2, 0))
+        self.footer([("Done", self.destroy, "accent")], note_label=True)
+        self.panel = VoicePanel(self, self, 620, on_pick=self.pick)      # the dialog's height bounds the grid
+        self.panel.pack(fill="both", expand=True, padx=22)
+        self.show_tab(self.tab)
+
+    def show_tab(self, set_name):
+        self.tab = set_name
+        if self.tab_bar:
+            self._tabs()
+        voice_set = next(item for item in self.entry["sets"] if item["name"] == set_name)
+        in_use = set_name == talkback.active_set(self.entry)["name"]
+        self.message("")
+        self.panel.load(self.entry, voice_set, lambda: talkback.keys_of(self.entry),
+                        ticked=voice_set["voice"] if in_use else "")
+
+    def _tabs(self):
+        """Model 1, Model 2 ..., the one in use first: the shown one in bold and underlined."""
+        for child in self.tab_bar.winfo_children():
+            child.destroy()
+        for tab in model_tabs(self.entry):
+            shown = tab["set"] == self.tab
+            pick = (lambda name=tab["set"]: self.show_tab(name))
+            label = button(self.tab_bar, tab["label"], pick, self.c, "ghost" if shown else "quiet",
+                           background=self.c["bg"])
+            label.configure(font=font(10, "bold underline" if shown else "normal"), padx=0, pady=2)
+            label.pack(side="left", padx=(0, 22))
+            if shown:
+                self.tab_model.configure(text=tab["model"])
+
+    def pick(self, voice):
+        self.choose({"set": self.tab, "voice": voice, "voices": self.panel.voices_with(voice)})
+
+    def choose(self, row):
+        """This provider's voice from now on. Its place in the order stays: the arrows set that."""
+        self.app.settings.set_voice(self.entry["id"], row["set"], row["voice"], row.get("voices"))
+        self.entry = self.app.settings.source(self.entry["id"])    # the save read the file again: a new dict
+        self.app.save_and_reload()
+        self.chosen(row)
+
+    def chosen(self, row):
+        """Mark what was just saved: its model is now the first tab."""
+        voice_set = next(item for item in self.entry["sets"] if item["name"] == row["set"])
+        self.panel.entry, self.panel.voice_set = self.entry, voice_set
+        self.panel.saved, self.panel.picked = saved_voices(voice_set), row["voice"]
+        if self.tab_bar:
+            self._tabs()
+        if self.panel.state != "typed":
+            self.panel.render()
 
 
 class TalkersDialog(Dialog):
@@ -1379,12 +1993,23 @@ class TalkersDialog(Dialog):
         self.footer([("Done", self.destroy, "ghost")], note_label=True)
         holder = card(self, self.c)
         holder.pack(fill="both", expand=True, padx=22)
-        self.rows = Scroll(holder, self.c, height=self.height - 190)
+        switch = app._switch_row(holder, "Reads Agent Names before talkback",
+                                 "Your agent's names are as registered in the list below.",
+                                 app.settings["say_names"], self.say_names)
+        switch.pack_configure(padx=(0, Scroll.THUMB + 31))    # over the Active switches of the rows
+        self.names_switch = switch
+        divider(holder, self.c)
+        self.rows = Scroll(holder, self.c, height=self.height - 262)
         self.rows.pack(fill="both", expand=True)
         self.rows.body.grid_columnconfigure(0, weight=1)
         self.bind("<MouseWheel>", self.rows.scroll)  # the wheel works over a row's own widgets too
         self.lines = {}                              # talker id: its widgets
         self.render()
+
+    def say_names(self, wanted):
+        """Move at once, then write it and tell the running program, as the main window's switches do."""
+        self.names_switch.set(wanted)
+        self.app._save_and_reload("say_names", wanted)
 
     def render(self):
         self.rows.clear()
@@ -1415,15 +2040,59 @@ class TalkersDialog(Dialog):
                                  highlightbackground=self.c["line"], width=28, anchor="w", padx=10, pady=5)
         selector.pack(side="right", padx=(0, 4))
         words.pack(side="left")
-        folder = tk.Label(words, text=row["folder"], bg=self.c["card"], fg=self.c["text"], font=font(11, "bold"),
-                          justify="left", wraplength=190)
+        hint = row["folder"]
+        own_name = talkback.shown_name(row)                    # the same name a reply is announced with
+        parent_name = hint[:-len(own_name)].rstrip("/")
+        bold_font = tkfont.Font(font=font(11, "bold"))
+        small_font = tkfont.Font(font=font(9))
+        own_text = middle_cut(own_name, FOLDER_HINT_WIDTH, bold_font.measure)
+        folder = tk.Label(words, text=own_text, bg=self.c["card"], fg=self.c["text"], font=font(11, "bold"),
+                          justify="left")
         folder.pack(anchor="w")
+        parent = None
+        cut = own_text != own_name
+        if parent_name:
+            parent_text = middle_cut(parent_name, FOLDER_HINT_WIDTH, small_font.measure)
+            parent = tk.Label(words, text=parent_text, bg=self.c["card"], fg=self.c["muted"], font=font(9),
+                              justify="left")
+            parent.pack(anchor="w")
+            cut = cut or parent_text != parent_name
         warning = tk.Label(words, text="", bg=self.c["card"], fg=self.c["warn"], font=font(9), justify="left",
                            wraplength=190)
         chosen = tk.StringVar()
         selector.configure(menu=self._voice_cascade(selector, talker_id, chosen))
-        return {"folder": folder, "speaks": speaks, "switch": switch, "selector": selector, "chosen": chosen,
-                "warning": warning}
+        self._bind_folder_tip(line, hint, cut)
+        return {"folder": folder, "parent": parent, "speaks": speaks, "switch": switch, "selector": selector,
+                "chosen": chosen, "warning": warning}
+
+    def _bind_folder_tip(self, row, full, cut):
+        """A small tooltip with the full folder path when either line was cut in the middle."""
+        if not cut:
+            return
+        state = {"tip": None, "after": None}
+
+        def show():
+            if state["tip"]:
+                return
+            tip = tk.Toplevel(row)
+            tip.overrideredirect(True)
+            tk.Label(tip, text=full, bg=self.c["card"], fg=self.c["text"], font=font(9), padx=6, pady=3).pack()
+            tip.geometry(f"+{row.winfo_rootx()}+{row.winfo_rooty() + row.winfo_height()}")
+            state["tip"] = tip
+
+        def enter(_):
+            state["after"] = row.after(500, show)
+
+        def leave(_):
+            if state["after"]:
+                row.after_cancel(state["after"])
+                state["after"] = None
+            if state["tip"]:
+                state["tip"].destroy()
+                state["tip"] = None
+
+        row.bind("<Enter>", enter)
+        row.bind("<Leave>", leave)
 
     def _captioned_switch(self, line, words, on, command):
         """A switch with its name under it: a row has two, so neither can go unnamed."""
@@ -1446,7 +2115,7 @@ class TalkersDialog(Dialog):
                 voices = tk.Menu(models, **look)
                 for voice in voice_set["voices"]:
                     choice = {"source": provider["id"], "set": voice_set["name"], "voice": voice}
-                    voices.add_radiobutton(label=talkback.voice_name(voice), variable=chosen,
+                    voices.add_radiobutton(label=voice, variable=chosen,
                                            value=json.dumps(choice, sort_keys=True),
                                            command=lambda choice=choice: self.change(talker_id, voice=choice))
                 models.add_cascade(label=voice_set["name"], menu=voices)
@@ -1484,7 +2153,13 @@ class TalkersDialog(Dialog):
 
 
 def main():
-    Console().mainloop()
+    try:
+        window = Console()
+    except talkback.OlderRunning as older:
+        talkback.log("console: an older copy is running and could not be closed; settings.json was not touched")
+        talkback.notice(str(older))
+        return
+    window.mainloop()
 
 
 if __name__ == "__main__":
