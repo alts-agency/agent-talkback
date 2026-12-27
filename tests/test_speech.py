@@ -6,14 +6,21 @@ Fixture names carry the expected decision as their prefix: `header-*` is spoken
 from the In short / From you header, `whole-*` whole, `first-*` first sentences.
 """
 import sys
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+import send  # noqa: E402
 import talkback  # noqa: E402
+from helpers import _strip_for_speech  # noqa: E402
+from test_priority import Served  # noqa: E402
 
 REPLIES = ROOT / "tests" / "replies"
+JSON_PART = '{"a":[1,2],"_id":"_x"},'       # minified JSON, all on one line: marks that begin and none that ends
 HOW = {"header": "header", "whole": "whole", "first": "first sentences"}
 
 
@@ -54,19 +61,54 @@ class SpokenWords(unittest.TestCase):
 
 class StripForSpeech(unittest.TestCase):
     def test_markdown_is_removed(self):
-        self.assertEqual(talkback._strip_for_speech("Run `pip install talkback` and read **the docs**."),
+        self.assertEqual(_strip_for_speech("Run `pip install talkback` and read **the docs**."),
                          "Run pip install talkback and read the docs.")
 
     def test_links_and_urls_go_but_their_words_stay(self):
-        self.assertEqual(talkback._strip_for_speech("See [the log](https://example.com/a/b)."),
+        self.assertEqual(_strip_for_speech("See [the log](https://example.com/a/b)."),
                          "See the log.")
 
     def test_acronyms_are_said_as_words(self):
-        self.assertEqual(talkback._strip_for_speech("The API returns JSON."),
+        self.assertEqual(_strip_for_speech("The API returns JSON."),
                          "The A P I returns jason.")
 
     def test_dashes_become_commas(self):
-        self.assertEqual(talkback._strip_for_speech("Fast \u2014 and cheap."), "Fast, and cheap.")
+        self.assertEqual(_strip_for_speech("Fast \u2014 and cheap."), "Fast, and cheap.")
+
+
+    def test_underscores_go_round_words_and_stay_in_names(self):
+        for text, words in (("Read _this_ and __that__ now.", "Read this and that now."),
+                            ("_One_ here, _two is open.", "One here, _two is open."),
+                            ("An _id and a_name stay.\nA _word_ goes.", "An _id and a_name stay.\nA word goes."),
+                            ("It ends (_here_)_ and _there.", "It ends (here)_ and _there.")):
+            with self.subTest(text):
+                self.assertEqual(_strip_for_speech(text), words)
+
+
+class LongLine(Served):
+    """A reply of many KB on one line: send.py waits 1 s for the answer, then sends it again."""
+
+    def test_its_words_are_found_at_once(self):
+        for text in (*(JSON_PART * count for count in (1000, 1800, 4130)),
+                     "The parser now keeps its place in the file. " * 2160):
+            for done in ("", "shop is done."):
+                with self.subTest(text[:20], length=len(text), done=done):
+                    started = time.thread_time()         # its own work, not that of a busy PC
+                    said, how = talkback.what_to_say(text, done)
+                    self.assertLess(time.thread_time() - started, 0.2)
+                    self.assertEqual(how, "first sentences")
+                    self.assertTrue(text.startswith(said) and said)
+
+    def test_it_is_queued_once_and_its_agent_goes_on(self):
+        self.hold()
+        with mock.patch.object(send, "HERE", self.dir), \
+                mock.patch.object(send, "start_talkback", side_effect=InterruptedError) as start:
+            started = time.monotonic()
+            self.assertTrue(send.deliver(JSON_PART * 1800, "script", int(self.url.rsplit(":", 1)[1])))
+            self.assertLess(time.monotonic() - started, 1)
+        start.assert_not_called()
+        self.assertEqual(self.waits(), 1)
+        self.assertEqual(self.rest(1), [talkback.what_to_say(JSON_PART * 1800)[0]])
 
 
 class GroqPieces(unittest.TestCase):

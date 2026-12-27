@@ -19,6 +19,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import talkback  # noqa: E402
+from helpers import _reset_pacing_state, _strip_for_speech  # noqa: E402
 from test_pacing import SHIPPED, local_voice  # noqa: E402
 
 V1 = {"enabled": True, "heygen_voice": "weston",
@@ -44,7 +45,7 @@ class SettingsFile(unittest.TestCase):
         talkback.LOG = self.dir / "talkback.log"
         talkback.SECRETS = self.dir / "secrets"
         talkback.HERE = self.dir  # a key beside the program stays inside the temporary folder
-        talkback._reset_pacing_state()
+        _reset_pacing_state()
         self.addCleanup(self.restore)
 
     def restore(self):
@@ -91,6 +92,12 @@ class SourceList(unittest.TestCase):
 
     def test_the_public_cap_is_seven(self):
         self.assertEqual(talkback.MAX_SOURCES, 7)
+
+    def test_the_settings_page_names_the_caps_and_how_many_sources_ship(self):
+        page = " ".join((ROOT / "docs" / "settings.md").read_text(encoding="utf-8").split())
+        self.assertIn(f"Talkback reads at most {talkback.MAX_SOURCES} sources and {talkback.MAX_SETS} voice sets per "
+                      "source.", page)
+        self.assertIn(f"The shipped sources take {len(talkback.SOURCES)} of the {talkback.MAX_SOURCES}.", page)
 
     def test_the_cap_keeps_the_first_seven_and_says_how_to_raise_it(self):
         many = [{"id": f"s{n}", "engine": "local", "sets": [LOCAL]} for n in range(9)]
@@ -328,8 +335,8 @@ class TrayMenu(SettingsFile):
                 pass
             return choose
 
-        return {"nothing": noop, "on": noop, "off": noop, "toggle": noop, "pick": pick, "volume": volume,
-                "open": noop, "reload": noop, "stop": noop, "quit": noop}
+        return {"nothing": noop, "on": noop, "off": noop, "toggle": noop, "click": noop, "hold": noop,
+                "pick": pick, "volume": volume, "open": noop, "reload": noop, "stop": noop, "quit": noop}
 
     def item(self, menu, text):
         """A menu item by its words, so a test names what it clicks instead of counting separators."""
@@ -339,15 +346,21 @@ class TrayMenu(SettingsFile):
         settings = self.settings()
         menu = talkback.tray_menu(settings, self.actions())
         self.assertEqual([item.text for item in menu.items],
-                         ["Toggle", "Agent Talkback", "Running", "- - - -", "Voice", "Volume", "Open console",
-                          "- - - -", "Skip current", "Reload settings", "- - - -", "Quit"])
+                         ["Toggle", "Agent Talkback", "Hold replies", "Running", "- - - -", "Voice", "Volume",
+                          "Open console", "- - - -", "Skip current", "Reload settings", "- - - -", "Quit"])
         self.assertTrue(self.item(menu, "Agent Talkback").checked)     # a tick while it is speaking
         self.assertFalse(self.item(menu, "Running").enabled)           # the status line is a label, not a command
+        hold = self.item(menu, "Hold replies")
+        self.assertEqual((hold.checked, hold.enabled), (False, True))
+        settings["hold"] = True
+        self.assertTrue(self.item(talkback.tray_menu(settings, self.actions()), "Hold replies").checked)
 
         settings["enabled"] = False
         menu = talkback.tray_menu(settings, self.actions())             # the words are made as the menu opens
         self.assertFalse(self.item(menu, "Agent Talkback").checked)
         self.assertIn("Not running", [item.text for item in menu.items])
+        hold = self.item(menu, "Hold replies")
+        self.assertEqual((hold.checked, hold.enabled), (False, False))
 
     def test_the_voice_menu_holds_every_provider(self):
         settings = self.settings()
@@ -687,14 +700,14 @@ class GeminiReachesAnExistingInstall(SettingsFile):
 
 class Prices(unittest.TestCase):
     def test_a_price_is_said_after_its_number(self):
-        self.assertEqual(talkback._strip_for_speech("It costs \u20ac5 today."), "It costs 5 euros today.")
-        self.assertEqual(talkback._strip_for_speech("That was $1,200."), "That was 1,200 dollars.")
+        self.assertEqual(_strip_for_speech("It costs \u20ac5 today."), "It costs 5 euros today.")
+        self.assertEqual(_strip_for_speech("That was $1,200."), "That was 1,200 dollars.")
 
     def test_a_price_written_after_the_number_still_reads(self):
-        self.assertEqual(talkback._strip_for_speech("Billed 5\u20ac monthly."), "Billed 5 euros monthly.")
+        self.assertEqual(_strip_for_speech("Billed 5\u20ac monthly."), "Billed 5 euros monthly.")
 
     def test_a_percentage_still_reads(self):
-        self.assertEqual(talkback._strip_for_speech("Up 14% this week."), "Up 14 percent this week.")
+        self.assertEqual(_strip_for_speech("Up 14% this week."), "Up 14 percent this week.")
 
 
 if __name__ == "__main__":

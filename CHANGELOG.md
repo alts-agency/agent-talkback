@@ -1,7 +1,58 @@
 # Changelog
 What a user of Talkback would notice. Format follows Keep a Changelog; versions follow semver.
 
-## [Unreleased]
+## [0.8.0] - 2026-12-28
+
+### Added
+- **Tailscale devices** in the setup window, on the tab **General**: agents on your other computers speak on this PC. It
+  works only with Tailscale, on both computers, and is off until you switch it on or click **+ Add a computer**. That
+  button shows four steps, and each gets its tick by itself. One of them gives you a text for the agent on the other
+  computer, which needs Python 3 and one small script. The last one says that the other computer is connected.
+  `docs/agents.md` has the steps by hand. The tab lists each computer that spoke and when it was last heard, with
+  **Remove** to shut it out and **Allow** to let it in again.
+- **Hold replies**: replies are kept while you are busy or away. A click on the tray icon now holds, and the next click
+  plays. **Hold replies** in the tray menu and on the tab **Playback** of the setup window does the same. A click no
+  longer turns Talkback off: for that, right-click the icon and untick **Agent Talkback**, or use **Talkback Voice** on
+  that tab. While it holds, the icon is two mint bars, and pointing at it shows how many replies wait. When it ends you
+  hear what waited, one reply after another: first what needs you, then the others in the order they arrived. All of it
+  is kept in memory only, so a restart loses it. `docs/settings.md` has the rules.
+- **Skip summaries** on the tab **Playback** of the setup window, under **Hold replies**: you hear only what an agent
+  needs from you, or that it is done. It is off until you switch it on, and is `skip_summaries` in `settings.json`.
+
+### Changed
+- The setup window has four tabs: **Voices**, **Playback**, **Agents** and **General**. Every setting is still there and
+  does the same. All tabs have one window size, and the window now fits on a small screen. Ctrl+Tab goes to the next tab.
+  **Agents** holds the list of your agents, which had a window of its own (**Voices by Agent**), and an agent that speaks
+  for the first time appears in it at once. **General** holds what is about this PC and your other computers.
+- What needs you is spoken first: an agent that waits for you, then a reply that asks you something (its `From you:` part),
+  then everything else. The reply that is playing still finishes.
+- Each agent waits with only its latest reply or notice: a newer one replaces the one you have not heard yet. Agents
+  that work in the same folder count as one agent. `docs/settings.md` has the rules under **What is spoken first**.
+
+### Fixed
+- A long reply on one line, such as minified JSON, is heard once, and its agent goes on at once. It could be heard several
+  times.
+- **Hold replies** also keeps the reply that is still being made: no more of it is sent to your voice provider, and you
+  hear it when you let go. It was spoken in full while Talkback held.
+- No more silence of many seconds between two replies: the next one is made ready while the one before it is spoken.
+- Updating with the install line no longer says it downloads the voice (about 72 MB) when the voice is already on your PC.
+- On another computer, a `settings.json` that `send.py` cannot read no longer holds your agent up or starts anything, and
+  one written by PowerShell's `>` (UTF-16) is read.
+- Talkback starts when `settings.json` holds something other than settings, such as `[]`: it keeps that file as
+  `settings.bad.json` and uses the built-in settings, as it does for any broken file.
+- An agent that asked for permission and then finished with only "Done." or code is no longer announced as waiting for
+  you.
+- Turning Talkback off or on, or holding replies, works also at the moment another program reads `settings.json`. The change
+  could stay out of the file, and the tray icon kept showing the old state.
+- A broken `settings.json` is kept also when an older `settings.bad.json` cannot be written over. It then gets a name of
+  its own, which the log says.
+- Switching speaking off now throws away the replies that were waiting. Off and quickly on again could still speak them.
+- Many agents that reply at the same moment on a busy PC all get through. Talkback could refuse some of them.
+- The setup window no longer says at times that Talkback is not running while it is: an answer of Talkback could get lost.
+- An agent's name is said once, also when its reply begins with it, as in "Talkback - The audit is done."
+- A reply that needs you is known as one also when `In short:` and `From you:` stand on one line or are not bold. It
+  waited behind finished replies.
+- `talkback.log` no longer loses a line when two things happen at the same moment.
 
 ## [0.7.0] - 2026-12-22
 

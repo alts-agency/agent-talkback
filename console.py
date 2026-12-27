@@ -2,10 +2,11 @@
 
     python console.py          (or  Open console  in the tray menu)
 
-It lists the providers in the order a reply tries them, the voice on this PC among them, with an up and
-a down arrow on each row. It changes any row's voice, showing every voice as a tile with its own Test, edits a provider
-and its key, starts Agent Talkback at login, and links to the project's website. It uses Windows'
-light or dark mode, whichever Windows is in.
+It has four tabs. Voices lists the providers in the order a reply tries them, the voice on this PC among them, with an
+up and a down arrow on each row. It changes any row's voice, showing every voice as a tile with its own Test, and edits
+a provider and its key. Playback says what is spoken and how loud, Agents gives each agent its voice, and General starts
+Agent Talkback at login and lets agents on other computers speak here through Tailscale. The window links to the
+project's website and uses Windows' light or dark mode, whichever Windows is in.
 
 Every change is written to settings.json and the running program is asked to reload, so nothing restarts and the
 tray never disagrees with this window.
@@ -13,6 +14,8 @@ tray never disagrees with this window.
 import base64
 import copy
 import ctypes
+import datetime
+import http.client
 import json
 import os
 import queue
@@ -26,6 +29,7 @@ import tkinter as tk
 import urllib.parse
 import urllib.request
 import webbrowser
+from ctypes import wintypes
 from importlib import util
 from pathlib import Path
 from tkinter import font as tkfont
@@ -34,9 +38,14 @@ from tkinter import messagebox
 HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
 import send      # noqa: E402  its quoting rule for PowerShell
+import tailnet   # noqa: E402
 import talkback  # noqa: E402
 
-WEBSITE = "https://alts.agency"      # the one link in the window, at the very bottom
+WEBSITE = "https://alts.agency"      # the link at the top right of the window
+TAILSCALE_DOWNLOAD = "https://tailscale.com/download"
+AGENT_GUIDE = "https://github.com/alts-agency/agent-talkback/blob/main/docs/agents.md"
+TAILNET_EVERY = 30000     # ms between two questions to Tailscale while the window is open
+STEPS_EVERY = 3000        # ms between two looks of Add a computer while it is open
 PACKAGES = {"ptts": "ptts", "sounddevice": "sounddevice", "pystray": "pystray", "PIL": "Pillow"}
 KEY_WORDS = {"ready": "Set", "missing": "", "outside": "Outside secrets"}     # without one, the name says so
 MAX_LISTED = 150          # voices drawn at once in the voice list; the filter finds the rest
@@ -49,6 +58,15 @@ LIST_FAILED = "Could not get the voice list. Showing the voices saved here."
 NO_LIST = "Could not get the voice list."
 TYPING_PAUSE = 700        # ms after the last key before a new model's voices are read
 ONE_TEST = threading.Lock()                                                             # one test line plays at a time
+TABS = ("Voices", "Playback", "Agents", "General")      # the window opens on the first
+CONNECT_PATIENCE = 0.25   # s for the program to be there: it is at once on this PC, and Windows takes 2 s to say no
+AGENTS_HEIGHT = 402       # px of the list of agents; on a small screen it gets what the window leaves it
+AGENTS_LEAST = 80         # and no less than this, about one row
+HOLD_WORDS = {            # under Hold replies, by whether it holds; None while Talkback Voice is off
+    False: "",
+    True: "Replies wait here. Switch this off to hear them one after another.",
+    None: "Talkback Voice is off, so nothing is kept."}
+DEVICE_NAME_WIDTH = 780   # px the name of another computer gets beside its button; a longer one is cut in the middle
 TILES_ACROSS = 3          # voices on one line of that list
 TILE_NAME_WIDTH = 130     # px a voice's name gets in its tile; a longer one is cut in the middle
 SAVED_KEY = "x" * 12      # what a saved key's masked field holds: the key itself is never put on the screen
@@ -64,6 +82,12 @@ def font(size, weight="normal"):
 
 
 FOLDER_HINT_WIDTH = 190
+
+
+def wrap_width(text, room, measure):
+    """The wraplength for a text of one or two lines: room, or less where the last word would stand alone on its line."""
+    head = text.rpartition(" ")[0]
+    return min(room, measure(head) - 1) if head and measure(text) > room else room
 
 
 def middle_cut(text, width, measure):
@@ -111,6 +135,30 @@ def dark_title_bar(window, dark):
                 return
     except (AttributeError, OSError):
         pass
+
+
+def place(window, geometry):
+    """Give a window its place now. Tk would wait until it is idle, and forgets the place when Windows changes the order
+    or the frame of the window before that, as it does when another window opens."""
+    window.geometry(geometry)
+    window.update_idletasks()
+
+
+def work_area(window):
+    """(left, top, right, bottom) of the screen without the taskbar, on the monitor this window stands on: one to the
+    left of the main one has negative numbers. None where Windows does not say."""
+    class MonitorInfo(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("monitor", wintypes.RECT), ("work", wintypes.RECT),
+                    ("flags", wintypes.DWORD)]
+    try:
+        user32 = ctypes.windll.user32
+        monitor = user32.MonitorFromWindow(user32.GetParent(window.winfo_id()), 2)      # 2: the nearest one
+        found = MonitorInfo(size=ctypes.sizeof(MonitorInfo))
+        if user32.GetMonitorInfoW(monitor, ctypes.byref(found)):
+            return found.work.left, found.work.top, found.work.right, found.work.bottom
+    except (AttributeError, OSError):
+        pass
+    return None
 
 
 # ── What the window needs from Windows ─────────────────────────────────────────────────────────────
@@ -186,39 +234,92 @@ def set_desktop(enabled):
     return _write_shortcut(desktop_link(), "console.py", enabled)
 
 
-def reload_running(port):
-    """Ask the running program to re-read settings.json. False when it is not running."""
-    request = urllib.request.Request(f"http://127.0.0.1:{port}/reload", method="POST", data=b"{}",
+def _told_running(port, path, body):
+    """Whether the running program took this request; it refuses one that does not say it is JSON."""
+    request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method="POST",
+                                     data=json.dumps(body).encode("utf-8"),
                                      headers={"Content-Type": "application/json"})
     try:
         urllib.request.urlopen(request, timeout=1).read()
         return True
     except OSError:
         return False
+
+
+def reload_running(port):
+    """Ask the running program to re-read settings.json. False when it is not running."""
+    return _told_running(port, "/reload", {})
 
 
 def set_speaking(port, enabled):
     """Switch the running program's voice on or off; False when it is not running."""
-    request = urllib.request.Request(f"http://127.0.0.1:{port}/enabled", method="POST",
-                                     data=json.dumps({"enabled": bool(enabled)}).encode("utf-8"),
-                                     headers={"Content-Type": "application/json"})
+    return _told_running(port, "/enabled", {"enabled": bool(enabled)})
+
+
+def set_hold(port, hold):
+    """Have the running program hold replies or let go; False when it refuses, does not know Hold or is not running."""
+    return _told_running(port, "/hold", {"hold": bool(hold)})
+
+
+def program_state(port):
+    """What the running program does now: {"enabled", "hold"}, or None when it is not running. One from before Hold
+    does not hold. A tab waits for this before it opens, so a program that is not there is given up on soon."""
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=CONNECT_PATIENCE)
     try:
-        urllib.request.urlopen(request, timeout=1).read()
-        return True
-    except OSError:
-        return False
+        connection.connect()
+        connection.sock.settimeout(1)          # it is there, and can be busy
+        connection.request("GET", "/status")
+        response = connection.getresponse()
+        if response.status != 200:
+            return None
+        status = json.loads(response.read())
+        return {"enabled": bool(status.get("enabled", True)), "hold": status.get("hold") is True}
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    finally:
+        connection.close()
 
 
 def speaking(port):
     """Whether the running program would speak now: True, False, or None when it is not running."""
+    state = program_state(port)
+    return state and state["enabled"]
+
+
+def door_is_shut():
+    """Whether the program says in door.json that it could not open the way in for other computers."""
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/status", timeout=1) as response:
-            return bool(json.loads(response.read()).get("enabled", True))
+        door = json.loads(talkback.SETTINGS.with_name("door.json").read_text(encoding="utf-8"))
+        return door["problem"] in ("port", "used", "failed")
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def device_lines(today):
+    """The row for each device that has sent something, the last heard first: (its id, its name, the line under it,
+    whether it is removed). Nothing for a file that cannot be read: the program deals with that at the next request."""
+    try:
+        devices = talkback.read_devices()
     except (OSError, ValueError):
-        return None
+        return ()
+    lines = []
+    for device_id, row in sorted(devices.items(), key=lambda item: item[1]["last"], reverse=True):
+        state = "Removed" if row["removed"] else f"Last heard {day_words(row['last'], today)}"
+        lines.append((device_id, row["name"], state, row["removed"]))
+    return tuple(lines)
 
 
 # ── The words this window shows ────────────────────────────────────────────────────────────────────
+
+def day_words(moment, today):
+    """The day of this moment, as said on the day `today`: today, yesterday or its date, with another year named."""
+    day = datetime.datetime.fromisoformat(moment).date()
+    if day == today:
+        return "today"
+    if day == today - datetime.timedelta(days=1):
+        return "yesterday"
+    return f"{day.day} {day:%B}" + (f" {day.year}" if day.year != today.year else "")
+
 
 def key_words(entry):
     """The Key column: where this source's key stands, or how many it has."""
@@ -439,6 +540,38 @@ def test_words(voice):
 
 # ── Where a model's voices come from, and what Test says ───────────────────────────────────────────
 
+def setup_text(name, port):
+    """What Copy setup puts on the clipboard: the steps for the agent on another computer. `name` is this PC's full
+    name on Tailscale, because Tailscale answers a bare address with 404."""
+    address, short = f"http://{name}:{port}", name.partition(".")[0]
+    return f"""\
+Set up Talkback on this computer, so that the agents here speak aloud on my other PC, {short}. Talkback runs on \
+that PC. This computer needs only Python 3 and one small script, and reaches that PC through Tailscale. Do these steps in order.
+
+1. Check that this computer has Python 3 and find the full path of that Python. If there is none, ask me to install it \
+and wait.
+
+2. Make a folder .talkback in my home folder. If it is there already, keep everything in it. Download
+{address}/send.py
+into that folder as send.py. If the download fails, stop here. Tell me to check that Tailscale runs on both computers \
+with the same account, that Talkback runs on {short} with "Tailscale devices" switched on in the tab General of its \
+setup window, and to look at the end of talkback.log in the Talkback folder on {short}.
+
+3. Write a file settings.json beside send.py that holds exactly this:
+{json.dumps({"address": address})}
+
+4. Ask me which agents on this computer should speak. Set the hook of each one as this page says, under "An agent on \
+another computer" and in the part for that agent:
+{AGENT_GUIDE}
+Where the page shows Windows paths, use the Python 3 of this computer and the send.py from step 2, both as full paths. \
+Copy a config file before you change it, and keep every entry that is there.
+
+5. From a project folder, send one test reply with that Python and that send.py, both as full paths:
+<python> <send.py> --source <agent> --text "Talkback is connected to this computer."
+send.py prints nothing, also when it fails, so ask me whether I heard it on {short}.
+"""
+
+
 def voice_kind(entry, model):
     """Where this model's voices come from: 'fixed' (a list that ships), 'openrouter'
     or 'cartesia' (the provider is asked), or 'typed' (no list: one voice id)."""
@@ -539,7 +672,7 @@ def try_voice(entry, voice_set, voice, keys, volume, stop):
                     talkback.play(path, stop, volume)
         return ""
     except Exception as error:
-        talkback.log(f"console: test {entry['id']}/{voice_set['name']} did not speak ({talkback._error_name(error)})")
+        talkback.note(f"console: test {entry['id']}/{voice_set['name']} did not speak ({talkback._error_name(error)})")
         return refusal_words(error)
 
 
@@ -594,6 +727,7 @@ class Scroll(tk.Frame):
         surface = colours[bg]
         super().__init__(parent, bg=surface)
         self.colours, self.first, self.last, self.grab = colours, 0.0, 1.0, None
+        self.settling = False
         self.canvas = tk.Canvas(self, bg=surface, height=height, highlightthickness=0, bd=0)
         self.track = tk.Canvas(self, width=self.THUMB + 10, height=1, bg=surface, highlightthickness=0, bd=0,
                                cursor="hand2")      # height: it fills what the list gets, and never sets it
@@ -602,16 +736,31 @@ class Scroll(tk.Frame):
         self.canvas.configure(yscrollcommand=self.moved)
         self.canvas.pack(side="left", fill="both", expand=True)
         self.track.pack(side="right", fill="y")
-        self.body.bind("<Configure>", lambda event: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.body.bind("<Configure>", lambda event: self.measure())
         self.canvas.bind("<Configure>", self.resized)
+        self.canvas.bind("<Map>", self.back_in_sight)
         self.canvas.bind("<MouseWheel>", self.scroll)
         self.body.bind("<MouseWheel>", self.scroll)
         self.track.bind("<Configure>", lambda event: self.draw())
         self.track.bind("<Button-1>", self.press)
         self.track.bind("<B1-Motion>", self.drag)
 
+    def measure(self):
+        """The canvas scrolls as far as its content is high now."""
+        if not self.settling:
+            self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+
+    def settle(self):
+        """Lay out what was drawn, and only then measure it: a new row has no height for a moment, and a canvas whose
+        content gets lower than the view goes up and does not come back."""
+        self.settling = True
+        self.update_idletasks()
+        self.settling = False
+        self.measure()
+
     def scroll(self, event):
-        self.canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+        if self.canvas.yview() != (0.0, 1.0):      # Tk also moves content that is shorter than its canvas
+            self.canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
 
     def clear(self):
         for child in self.body.winfo_children():
@@ -622,6 +771,11 @@ class Scroll(tk.Frame):
         """The body is always as wide as the canvas, so a row fills the width it is given."""
         self.canvas.itemconfigure(self.window, width=event.width)
         self.draw()
+
+    def back_in_sight(self, event):
+        """A canvas that is out of sight, as in a minimised window, scrolls without moving its body, and does not make
+        up for it by itself. Setting any option of it does."""
+        self.canvas.configure(bg=self.canvas.cget("bg"))
 
     def moved(self, first, last):
         self.first, self.last = float(first), float(last)
@@ -663,30 +817,6 @@ def table(parent, columns, colours):
                  anchor="w").grid(row=0, column=index, sticky="w", pady=(13, 9))
     frame.grid_columnconfigure(len(columns), weight=0)
     return frame
-
-
-def hover(widgets, colours, colour_name="hover", cursor="hand2"):
-    """Light a row up as the pointer crosses it (and every label inside it)."""
-    normal = colours["card"]
-
-    def lighten(event=None):
-        for widget in widgets:
-            if not isinstance(widget, tk.Button):
-                widget.configure(bg=colours[colour_name])
-
-    def plain(event=None):
-        for widget in widgets:
-            if not isinstance(widget, tk.Button):
-                widget.configure(bg=normal)
-
-    for widget in widgets:
-        widget.bind("<Enter>", lighten)
-        widget.bind("<Leave>", plain)
-        if cursor:
-            try:
-                widget.configure(cursor=cursor)
-            except tk.TclError:
-                pass
 
 
 class Slider(tk.Frame):
@@ -760,7 +890,7 @@ class Switch(tk.Canvas):
 
     def __init__(self, parent, colours, on, command):
         super().__init__(parent, width=46, height=24, bg=colours["card"], highlightthickness=0, bd=0, cursor="hand2")
-        self.colours, self.on, self.command = colours, bool(on), command
+        self.colours, self.on, self.command, self.faded = colours, bool(on), command, False
         self.bind("<Button-1>", lambda event: self.command(not self.on))
         self.draw()
 
@@ -772,14 +902,32 @@ class Switch(tk.Canvas):
         self.on = on
         self.draw()
 
+    def fade(self, faded):
+        """Pale, with a plain pointer, while it cannot be switched on. A click still reaches its command."""
+        if faded == self.faded:
+            return
+        self.faded = faded
+        self.configure(cursor="arrow" if faded else "hand2")
+        self.draw()
+
     def draw(self):
         self.delete("all")
         track = self.colours["accent"] if self.on else self.colours["line"]
+        if self.faded:
+            track = blend(track, self.colours["card"], 0.7)
         self.create_oval(2, 3, 20, 21, fill=track, outline=track)
         self.create_oval(26, 3, 44, 21, fill=track, outline=track)
         self.create_rectangle(11, 3, 35, 21, fill=track, outline=track)
         knob = 35 if self.on else 11
         self.create_oval(knob - 8, 4, knob + 8, 20, fill=self.colours["card"], outline="")
+
+
+class WindowSettings(talkback.Settings):
+    """settings.json as this window edits it. The program keeps `enabled` and `hold` over a reload, because it is what
+    speaks; here the file has them right: the tray can have changed them since this window looked."""
+
+    def reload(self):
+        self.__init__()
 
 
 # ── The console window ────────────────────────────────────────────────────────────────────────────
@@ -805,15 +953,25 @@ class Console(tk.Tk):
             self.iconphoto(True, tk.PhotoImage(file=str(HERE / "assets" / "icon-256.png")))
         except tk.TclError:
             pass
-        self.settings = talkback.Settings()
+        self.settings = WindowSettings()
         if closed is not None:           # this folder's Talkback takes the older one's place; WMI takes a moment
             threading.Thread(target=send.start_talkback).start()
         self.stamp = self._stamp()
         self.results = queue.Queue()     # what the worker threads (the two switches) hand back
+        self.telling = None              # the last thread that told the program of a switch: the next one waits for it
+        self.untold = 0                  # clicks on those switches that the program has not answered yet
         self.provider_signature = None   # the last table drawn, so an unchanged one is not drawn again
         self.provider_lines, self.provider_order, self.sliding = {}, [], None
+        self.tailnet = None              # what Tailscale said last; None when it is not running
+        self.asked, self.answered = 0, 0      # questions to Tailscale are numbered: the last one, the newest answered
+        self.devices_click = None        # the question a click on the switch waits for
+        self.devices_shown = None        # what stands under that switch
+        self.adding = None               # Add a computer while it is open
+        self.tab = TABS[0]               # the open tab; opening the first one can already show new settings
+        self.poll_tailnet()
         self._build()
         self.refresh()
+        self.open_inside()
         self.after(10, lambda: dark_title_bar(self, self.dark))
         self.after(120, self.drain)
         self.after(2000, self.watch)
@@ -821,74 +979,158 @@ class Console(tk.Tk):
     # ── Building the window ──
 
     def _build(self):
-        self.grid_rowconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
         self.grid_columnconfigure(0, weight=1)
+        self.top = tk.Frame(self, bg=self.c["bg"])           # above the scrolling part, so the tabs are always in reach
+        self.top.grid(row=0, column=0, sticky="ew", padx=(24, 24 + Scroll.THUMB + 10))      # as wide as the cards
         self.scroller = Scroll(self, self.c, bg="bg")
-        self.scroller.grid(row=0, column=0, sticky="nsew")
-        body = self.body = self.scroller.body
+        self.scroller.grid(row=1, column=0, sticky="nsew")
+        self.body = self.scroller.body
 
-        header = tk.Frame(body, bg=self.c["bg"], padx=24)
-        header.pack(fill="x", pady=(22, 14))
-        left = tk.Frame(header, bg=self.c["bg"])
-        left.pack(side="left", fill="x", expand=True)
-        tk.Label(left, text="Agent Talkback", bg=self.c["bg"], fg=self.c["text"],
-                 font=font(22, "bold")).pack(anchor="w")
-        tk.Label(left, text="Released as open source by Alts Agency. This Agent Talkback tool allows your agents to speak back to you as they reply. "
-                            "You can find updates and instructions on our website.", bg=self.c["bg"], fg=self.c["muted"], font=font(10),
-                 justify="left", wraplength=720).pack(anchor="w", pady=(4, 0))
-
+        header = tk.Frame(self.top, bg=self.c["bg"])
+        header.pack(fill="x", pady=(20, 12))
+        tk.Label(header, text="Agent Talkback", bg=self.c["bg"], fg=self.c["text"],
+                 font=font(22, "bold")).pack(side="left")
         self.link = tk.Label(header, text="alts.agency \u2197", bg=self.c["bg"], fg=self.c["accent"],
                              font=font(10, "bold"), cursor="hand2")
-        self.link.pack(side="right", anchor="n", padx=(18, 0), pady=(6, 0))
+        self.link.pack(side="right", padx=(18, 0), pady=(8, 0))
         self.link.bind("<Button-1>", lambda event: webbrowser.open(WEBSITE))
         self.link.bind("<Enter>", lambda event: self.link.configure(font=font(10, "bold underline")))
         self.link.bind("<Leave>", lambda event: self.link.configure(font=font(10, "bold")))
 
-        self._section(body, "Voice order", "", ("+  Add provider", self.add_provider))
-        self.provider_card = card(body, self.c)
-        self.provider_card.pack(fill="x", padx=24, pady=(0, 18))
-
-        switches = card(body, self.c)
-        switches.pack(fill="x", padx=24, pady=(0, 28))
-        agents = self._card_row(switches, "Voices by Agent",
-                                "You can customize different voices for different agents if you run an agent fleet.")
-        self.agents_change = button(agents, "Change", self.change_talkers, self.c, "ghost")
-        self.agents_change.pack(side="right", pady=(2, 0))
-        divider(switches, self.c)
-        self.voice_switch = self._switch_row(
-            switches, "Talkback Voice",
-            "Reply text goes to your voice providers only while this is on.",
-            self.settings["enabled"], self.toggle_speaking)
-        divider(switches, self.c)
-        self.volume_slider = self._slider_row(
-            switches, "Volume", "How loud Talkback speaks, separate from Windows volume.",
-            self.settings["volume"], 0, 100, 5, self.set_volume)
-        divider(switches, self.c)
-        self.lower_slider = self._slider_row(
-            switches, "Other sounds while speaking",
-            "Other apps are turned down to this level while a reply plays (100% leaves them unchanged).",
-            self.settings["lower_others"], 0, 100, 10, self.set_lower_others)
-        divider(switches, self.c)
-        self.startup_on = tk.BooleanVar(value=startup_enabled())
-        self.switch = self._switch_row(switches, "Start with Windows",
-                                       "Agent Talkback starts in the tray when you log in.",
-                                       self.startup_on.get(), self.toggle_startup)
-        divider(switches, self.c)
-        self.desktop_on = tk.BooleanVar(value=desktop_enabled())
-        self.desktop_switch = self._switch_row(switches, "Desktop shortcut",
-                                               "Puts Agent Talkback on your desktop, and takes it away when you switch "
-                                               "this off.",
-                                               self.desktop_on.get(), self.toggle_desktop)
+        self._tab_bar()
+        self.pages = {name: tk.Frame(self.body, bg=self.c["bg"]) for name in TABS}
+        self._voices_page(self.pages["Voices"])
+        self._playback_page(self.pages["Playback"])
+        self._agents_page(self.pages["Agents"])
+        self._general_page(self.pages["General"])
 
         self.bottom = tk.Frame(self, bg=self.c["bg"], padx=24, pady=12)
-        self.bottom.grid(row=1, column=0, sticky="ew")
+        self.bottom.grid(row=2, column=0, sticky="ew")
         self.bottom.grid_remove()        # shown only when there is something to say: a problem, or a missing package
         self.status = tk.Label(self.bottom, anchor="w", justify="left", bg=self.c["bg"], fg=self.c["bad"],
                                font=font(9), wraplength=760)
         self.status.pack(side="left")
         self.install = button(self.bottom, "Install packages", self.install_packages, self.c, "ghost")
         self.bind("<Escape>", lambda event: self.destroy())
-        self.bind("<MouseWheel>", self.scroller.scroll)
+        self.bind("<MouseWheel>", self.wheel)
+        self.bind("<Control-Tab>", lambda event: self.next_tab(1))
+        self.bind("<Control-Shift-Tab>", lambda event: self.next_tab(-1))
+        self.open_tab(TABS[0])           # last: it can show the whole window again
+
+    def _tab_bar(self):
+        """The four names over a thin line, each with a thicker line of its own that is seen while its page is open.
+        Each keeps the room of its bold name, open or not, so that opening one moves none."""
+        bar = tk.Frame(self.top, bg=self.c["bg"])
+        bar.pack(fill="x")
+        tk.Frame(self.top, bg=self.c["line"], height=1).pack(fill="x", pady=(0, 18))
+        self.tabs = {}
+        for name in TABS:
+            holder = tk.Frame(bar, bg=self.c["bg"])
+            holder.pack(side="left", padx=(0, 28))
+            ring = tk.Frame(holder, highlightthickness=1, highlightbackground=self.c["bg"],      # Windows draws none
+                            highlightcolor=self.c["accent"])                                     # round a Label
+            ring.pack(fill="x", pady=(0, 6))
+            tab = self.tabs[name] = tk.Label(ring, text=name, font=font(12, "bold"), bg=self.c["bg"], anchor="w",
+                                             padx=0, bd=1, cursor="hand2")
+            tab.pack(fill="x")
+            tab.bind("<FocusIn>", lambda event, ring=ring: ring.configure(highlightbackground=self.c["accent"]))
+            tab.bind("<FocusOut>", lambda event, ring=ring: ring.configure(highlightbackground=self.c["bg"]))
+            tab.mark = tk.Frame(holder, height=3, width=tab.winfo_reqwidth() + 2)     # and the ring's two sides
+            tab.mark.pack(fill="x")
+            tab.bind("<Button-1>", lambda event, name=name: (self.tabs[name].focus_set(), self.open_tab(name)))
+            tab.bind("<Left>", lambda event: self.tab_beside(-1))
+            tab.bind("<Right>", lambda event: self.tab_beside(1))
+
+    def open_tab(self, name):
+        """Show one page, from its top, as the program and the files have it now: they can have changed since the last
+        round of watch(). The others keep their widgets, which follow every change unseen; only the list of agents
+        waits until it is opened. The Tab key reaches only the open tab; when a tab has the focus, the focus goes
+        along."""
+        if not self.read_again():        # which shows all there is
+            if name == "Playback":
+                self.show_playback()
+            elif name == "General":
+                self.show_devices()
+        self.tab = name
+        if name == "Agents":
+            self.agents.opened()
+        for other, tab in self.tabs.items():
+            shown = other == name
+            tab.configure(font=font(12, "bold" if shown else "normal"), fg=self.c["text" if shown else "muted"],
+                          takefocus=int(shown))
+            tab.mark.configure(bg=self.c["accent" if shown else "bg"])
+            if shown:
+                self.pages[other].pack(fill="x")
+            else:
+                self.pages[other].pack_forget()
+        if self.focus_lastfor() in self.tabs.values():
+            self.tabs[name].focus_set()
+        self.scroller.canvas.yview_moveto(0)
+
+    def wheel(self, event):
+        """The wheel moves the open tab, and on Agents the list, also with the pointer over what stands in a row."""
+        (self.agents if self.tab == "Agents" else self.scroller).scroll(event)
+
+    def next_tab(self, step):
+        """Ctrl+Tab, round the ends. "break" keeps Tk's own Tab from moving the focus as well."""
+        self.open_tab(TABS[(TABS.index(self.tab) + step) % len(TABS)])
+        return "break"
+
+    def tab_beside(self, step):
+        """An arrow key on a tab; it stops at the first and the last one."""
+        self.open_tab(TABS[max(0, min(TABS.index(self.tab) + step, len(TABS) - 1))])
+
+    def _page_card(self, page):
+        box = card(page, self.c)
+        box.pack(fill="x", padx=24, pady=(0, 20))
+        return box
+
+    def _voices_page(self, page):
+        self._section(page, "Voice order", "", ("+  Add provider", self.add_provider))
+        self.provider_card = self._page_card(page)
+
+    def _playback_page(self, page):
+        spoken = self._page_card(page)
+        self.voice_switch = self._switch_row(
+            spoken, "Talkback Voice", "Replies go to your voice providers only while this is on.",
+            self.settings["enabled"], self.toggle_speaking)
+        divider(spoken, self.c)
+        self.hold_switch = self._switch_row(spoken, "Hold replies", HOLD_WORDS[False], False, self.toggle_hold)
+        divider(spoken, self.c)
+        self.skip_switch = self._switch_row(
+            spoken, "Skip summaries", "Hear only what an agent needs from you, or that it is done.",
+            self.settings["skip_summaries"], self.toggle_skip)
+        loudness = self._page_card(page)
+        self.volume_slider = self._slider_row(loudness, "Volume", "", self.settings["volume"], 0, 100, 5,
+                                              self.set_volume)
+        divider(loudness, self.c)
+        self.lower_slider = self._slider_row(loudness, "Other sounds while speaking", "",
+                                             self.settings["lower_others"], 0, 100, 10, self.set_lower_others)
+
+    def _agents_page(self, page):
+        self.names_switch = self._switch_row(
+            self._page_card(page), "Reads Agent Names before talkback",
+            "Your agent's names are as registered in the list below.", self.settings["say_names"], self.toggle_names)
+        self.agents = AgentList(self._page_card(page), self)
+        self.agents.pack(fill="x")
+        page.bind("<Unmap>", lambda event: self.agents.hide_tip())
+
+    def _general_page(self, page):
+        self._section(page, "This PC", "", None)
+        this_pc = self._page_card(page)
+        self.startup_on = tk.BooleanVar(value=startup_enabled())
+        self.switch = self._switch_row(this_pc, "Start with Windows", "", self.startup_on.get(), self.toggle_startup)
+        divider(this_pc, self.c)
+        self.desktop_on = tk.BooleanVar(value=desktop_enabled())
+        self.desktop_switch = self._switch_row(this_pc, "Desktop shortcut", "", self.desktop_on.get(),
+                                               self.toggle_desktop)
+        self._section(page, "Your other computers", "", ("+  Add a computer", self.add_computer))
+        others = self._page_card(page)
+        self.devices_switch = self._switch_row(
+            others, "Tailscale devices", "Agents on your other computers speak here.",
+            self.settings["tailscale_devices"], self.toggle_devices)
+        self.devices_panel = tk.Frame(others, bg=self.c["card"])      # packed only while it has something to show
 
     def _card_row(self, parent, title, note):
         """One setting in a card: the words on the left, room for its control on the right."""
@@ -897,9 +1139,17 @@ class Console(tk.Tk):
         words = tk.Frame(row, bg=self.c["card"])
         words.pack(side="left")
         tk.Label(words, text=title, bg=self.c["card"], fg=self.c["text"], font=font(11, "bold")).pack(anchor="w")
-        tk.Label(words, text=note, bg=self.c["card"], fg=self.c["muted"], font=font(9), justify="left",
-                 wraplength=560).pack(anchor="w", pady=(2, 0))
+        row.note = tk.Label(words, bg=self.c["card"], fg=self.c["muted"], font=font(9), justify="left", wraplength=560)
+        self._say_under(row, note)
         return row
+
+    def _say_under(self, row, words):
+        """The line under a row's name; without words there is none, and no gap where it would be."""
+        row.note.configure(text=words)
+        if words:
+            row.note.pack(anchor="w", pady=(2, 0))
+        else:
+            row.note.pack_forget()
 
     def _switch_row(self, parent, title, note, on, command):
         """One switch in a card: the words on the left, the switch on the right."""
@@ -936,19 +1186,51 @@ class Console(tk.Tk):
 
     def watch(self):
         """Follow a change made in the tray (or by hand) while this window is open."""
-        stamp = self._stamp()
-        if stamp and stamp != self.stamp:
-            self.settings = talkback.Settings()
-            self.stamp = self._stamp()    # loading writes the file: without this the window rewrites it every 2 s
-            self.refresh()
-        else:
+        if not self.read_again():
             self.show_speaking()      # the tray can be clicked while this window is open: follow it
+            self.skip_switch.set(self.settings["skip_summaries"])    # a save here can have read a change made by hand
+            self.show_agents()        # and an agent it heard first, or an order of voices changed on another tab
+            self.show_devices()       # and door.json and devices.json, which the program writes, and the day
         self.after(2000, self.watch)
 
+    def read_again(self):
+        """Read and show settings.json when it changed since this window read it; whether it had."""
+        stamp = self._stamp()
+        if not stamp or stamp == self.stamp:
+            return False
+        self.settings = WindowSettings()
+        self.stamp = self._stamp()        # loading writes the file: without this the window rewrites it every 2 s
+        self.refresh()
+        return True
+
+    def show_playback(self):
+        """All of Playback: what the program does now, and what the settings say."""
+        self.show_speaking()
+        self.skip_switch.set(self.settings["skip_summaries"])
+        self.volume_slider.set(self.settings["volume"])
+        self.volume_slider._saved = self.settings["volume"]
+        self.lower_slider.set(self.settings["lower_others"])
+        self.lower_slider._saved = self.settings["lower_others"]
+
     def show_speaking(self):
-        """The toggle follows the running program, and settings.json when there is no program to ask."""
-        state = speaking(self.settings["port"])
-        self.voice_switch.set(self.settings["enabled"] if state is None else state)
+        """Talkback Voice and Hold replies follow the running program, and settings.json when there is no program to
+        ask. What the program said, or None. While a click is on its way the program still says what was before it."""
+        if self.untold:
+            return None
+        state = program_state(self.settings["port"])
+        now = state or self.settings
+        self.voice_switch.set(now["enabled"])
+        self.show_hold(now["enabled"], now["hold"])
+        return state
+
+    def show_hold(self, enabled, hold):
+        """The switch of Hold replies and the words under its name, which can be longer or shorter than the last."""
+        self.hold_switch.set(enabled and hold)
+        self.hold_switch.fade(not enabled)
+        row, words = self.hold_switch.master, HOLD_WORDS[hold if enabled else None]
+        if row.note.cget("text") != words:
+            self._say_under(row, words)
+            self.fit()
 
     def toggle_speaking(self, wanted):
         """Move at once, write the file, then tell the running program beside the window.
@@ -961,8 +1243,61 @@ class Console(tk.Tk):
         self.settings["enabled"] = wanted
         self.settings.save()
         self.stamp = self._stamp()
-        threading.Thread(target=lambda: self.results.put(
-            ("voice", wanted, set_speaking(self.settings["port"], wanted))), daemon=True).start()
+        self.show_hold(wanted, self.settings["hold"])          # off ended Hold too
+        self._tell("voice", wanted, set_speaking)
+
+    def toggle_hold(self, wanted):
+        """The same for Hold replies. While Talkback Voice is off there is nothing to hold, and a click does nothing."""
+        if self.hold_switch.faded:
+            return
+        self.show_hold(True, wanted)
+        self.settings.reload()
+        self.settings["hold"] = wanted
+        self.settings.save()
+        self.stamp = self._stamp()
+        self._tell("hold", wanted, set_hold)
+
+    def toggle_skip(self, wanted):
+        """Move at once, then write it and tell the running program, which follows it from the next reply it speaks."""
+        self.skip_switch.set(wanted)
+        self._save_and_reload("skip_summaries", wanted)
+
+    def toggle_names(self, wanted):
+        """The same for Reads Agent Names before talkback."""
+        self.names_switch.set(wanted)
+        self._save_and_reload("say_names", wanted)
+
+    def show_agents(self):
+        """The switch over the list, and the list while it is open: a closed one is drawn when it opens."""
+        self.names_switch.set(self.settings["say_names"])
+        if self.tab == "Agents":
+            self.agents.follow()
+
+    def _tell(self, kind, wanted, ask):
+        """Tell the program on a thread, after what it was told before: two quick clicks arrive in their order."""
+        before, port, results = self.telling, self.settings["port"], self.results
+
+        def work():
+            if before:
+                before.join()
+            results.put((kind, wanted, ask(port, wanted)))
+        self.untold += 1
+        self.telling = threading.Thread(target=work, daemon=True)
+        self.telling.start()
+
+    def hold_not_taken(self):
+        """The program did not do what the click on Hold replies asked. The row and the file go back to what it does;
+        when none runs, the file decides, and the next start follows it. A later click settles it by itself."""
+        if self.untold:
+            return
+        state = self.show_speaking()
+        if state is None:
+            return talkback.note("console: hold switched, program not running")
+        self.settings.reload()
+        self.settings["hold"] = state["hold"]
+        self.settings.save()
+        self.stamp = self._stamp()
+        talkback.note("console: hold not switched, the program did not take it")
 
     def _save_and_reload(self, key, value):
         """Write one setting and ask the running program to read settings.json again."""
@@ -973,6 +1308,100 @@ class Console(tk.Tk):
         threading.Thread(target=lambda: self.results.put(
             (key, value, reload_running(self.settings["port"]))), daemon=True).start()
 
+    def poll_tailnet(self):
+        self.ask_tailnet()
+        self.after(TAILNET_EVERY, self.poll_tailnet)
+
+    def ask_tailnet(self):
+        """Ask Tailscale on a thread, which can take seconds; the answer comes back through `results`. The thread holds
+        the queue and not the window, which may be closed by then."""
+        self.asked += 1
+        number, results = self.asked, self.results
+        threading.Thread(target=lambda: results.put(("tailnet", number, tailnet.status())), daemon=True).start()
+
+    def tailnet_answered(self, number, found):
+        """Show what Tailscale said, and switch on if a click waited for it. An older question can be answered last."""
+        if number > self.answered:
+            self.answered, self.tailnet = number, found
+        if self.devices_click and number >= self.devices_click:
+            self.devices_click = None
+            if self.tailnet:
+                self._save_and_reload("tailscale_devices", True)
+        self.show_devices()
+        if self.adding:
+            self.adding.follow()
+
+    def toggle_devices(self, wanted):
+        """Off at once. On only after Tailscale says it runs, asked again at each click: it may have started since."""
+        if not wanted:
+            self.devices_click = None
+            self._save_and_reload("tailscale_devices", False)
+            self.show_devices()
+        elif not self.devices_click:
+            self.ask_tailnet()
+            self.devices_click = self.asked
+
+    def show_devices(self):
+        """The switch and what stands under it, drawn again only when they should show something else."""
+        on = self.settings["tailscale_devices"]
+        missing = self.answered > 0 and self.tailnet is None
+        self.devices_switch.set(on)
+        self.devices_switch.fade(missing and not on)
+        works = bool(self.tailnet) and on
+        shown = (missing, works and door_is_shut(), device_lines(datetime.date.today()) if works else ())
+        if shown == self.devices_shown:
+            return
+        self.devices_shown = shown
+        for child in self.devices_panel.winfo_children():
+            child.destroy()
+        if missing:
+            line = self._panel_line("Tailscale is not running on this PC. Install it and sign in, then switch this on.",
+                                    self.c["text"])
+            button(line, "Get Tailscale", lambda: webbrowser.open(TAILSCALE_DOWNLOAD), self.c, "accent",
+                   background=self.c["accent_soft"]).pack(side="right")
+        elif shown[1]:
+            self._panel_line("Your other computers cannot reach this PC yet. talkback.log says why.", self.c["warn"])
+        for device in shown[2]:
+            self._device_row(*device)
+        if any(shown):
+            self.devices_panel.pack(fill="x")
+        else:
+            self.devices_panel.pack_forget()
+        self.fit()
+
+    def _panel_line(self, words, colour):
+        """What is wrong with Tailscale devices, on a tint under its row."""
+        line = tk.Frame(self.devices_panel, bg=self.c["accent_soft"], padx=20, pady=8)
+        line.pack(fill="x")
+        tk.Label(line, text=words, bg=self.c["accent_soft"], fg=colour, padx=0, bd=0, font=font(9)).pack(side="left")
+        return line
+
+    def _device_row(self, device_id, name, state, removed):
+        """Another computer: its name, when it was last heard, and Remove, or Allow once it is removed."""
+        divider(self.devices_panel, self.c)
+        name = middle_cut(name, DEVICE_NAME_WIDTH, tkfont.Font(font=font(11, "bold")).measure)
+        button(self._card_row(self.devices_panel, name, state), "Allow" if removed else "Remove",
+               lambda: self.remove_device(device_id, not removed), self.c).pack(side="right")
+
+    def remove_device(self, device_id, removed):
+        """Remove or Allow. The program reads the file at each request, so there is nothing to reload."""
+        try:
+            talkback.set_device_removed(device_id, removed)
+        except (OSError, ValueError) as e:       # the row stays as the file has it
+            talkback.note(f"console: devices.json was not changed ({type(e).__name__})")
+        self.show_devices()
+
+    def add_computer(self):
+        self.read_again()            # the program can have switched Tailscale devices off since the last look
+        ComputerDialog(self).show()
+
+    def copy_setup(self):
+        self.copy(setup_text(self.tailnet.name, self.settings["tailscale_port"]))
+
+    def copy(self, words):
+        self.clipboard_clear()
+        self.clipboard_append(words)
+
     def set_volume(self, value):
         self._save_and_reload("volume", value)
 
@@ -981,17 +1410,15 @@ class Console(tk.Tk):
 
     def refresh(self):
         """Everything on screen comes from one read of settings: the toggle and the voice order table."""
-        self.show_speaking()
+        self.show_playback()
+        self.show_agents()
+        self.show_devices()
         self._provider_table()
 
         self.startup_on.set(startup_enabled())
         self.switch.set(self.startup_on.get())
         self.desktop_on.set(desktop_enabled())
         self.desktop_switch.set(self.desktop_on.get())
-        self.volume_slider.set(self.settings["volume"])
-        self.volume_slider._saved = self.settings["volume"]
-        self.lower_slider.set(self.settings["lower_others"])
-        self.lower_slider._saved = self.settings["lower_others"]
         missing = missing_packages()
         problems = [line for line in self.settings.problems if line]
         if problems or missing:            # the only lines worth a word: something is wrong, or something is missing
@@ -1008,14 +1435,57 @@ class Console(tk.Tk):
         self.fit()
 
     def fit(self):
-        """Size the window to what it shows, so a third provider is not cut off and a short list is not padded."""
-        self.update_idletasks()
+        """Size the window to its tallest page, so nothing is cut off and opening a tab changes nothing about it. Where
+        the screen is too small for that, the list of agents gets shorter before its page has to scroll."""
+        self.scroller.settle()
         extra = self.bottom.winfo_reqheight() if self.bottom.winfo_manager() else 0  # grid_remove() keeps a size
-        needed = self.body.winfo_reqheight() + extra + 2
+        extra += self.top.winfo_reqheight()
+        pages = {name: page.winfo_reqheight() for name, page in self.pages.items()}
+        listed = self.agents.winfo_reqheight()
+        pages["Agents"] += AGENTS_HEIGHT - listed
+        note = self.hold_switch.master.note
+        if not note.winfo_manager():       # its room is kept, so the window stays as it is when the line comes
+            pages["Playback"] += note.winfo_reqheight() + 2
+        needed = max(pages.values()) + extra + 2
         width = self.winfo_width() if self.winfo_width() > 1 else 1000
-        height = max(560, min(needed, self.winfo_screenheight() - 120))
-        self.geometry(f"{width}x{height}")
+        height = min(max(560, needed), self.winfo_screenheight() - 120)
+        moved = self._moved_up(height)
+        self.minsize(width, height)      # else Tk brings a window of fixed size back from the taskbar without its size
         self.scroller.canvas.configure(height=height - extra)
+        room = AGENTS_HEIGHT - max(0, pages["Agents"] - (height - extra))
+        if listed != max(room, AGENTS_LEAST):
+            self.agents.canvas.configure(height=max(room, AGENTS_LEAST))
+        place(self, f"{width}x{height}{moved}")
+
+    def _frame(self):
+        """(x, y, the width and the height that Windows' frame and title bar add to what this window shows)."""
+        x, y = self.winfo_x(), self.winfo_y()
+        edge = self.winfo_rootx() - x                     # as wide on the right and below as on the left
+        return x, y, 2 * edge, self.winfo_rooty() - y + edge
+
+    def _moved_up(self, height):
+        """The position to add to the new size: "" leaves the window where the user put it. Only one that gets higher,
+        and by that ends below the work area, goes up: by what is missing, and by no more than it gained."""
+        gained = height - self.winfo_height()
+        area = work_area(self) if gained > 0 and self.state() != "iconic" else None
+        if not area:
+            return ""
+        x, y, _, more = self._frame()
+        up = min(y + height + more - area[3], gained, y - area[1])      # the title bar stays in sight
+        return f"+{x}+{y - up}" if up > 0 else ""
+
+    def open_inside(self):
+        """Once, at opening: into the work area, when Windows placed the window partly outside it."""
+        self.update_idletasks()
+        area = work_area(self) if self.state() != "iconic" else None
+        if not area:
+            return
+        left, top, right, bottom = area
+        x, y, wider, higher = self._frame()
+        inside = (max(left, min(x, right - self.winfo_width() - wider)),
+                  max(top, min(y, bottom - self.winfo_height() - higher)))
+        if inside != (x, y):
+            place(self, f"+{inside[0]}+{inside[1]}")
 
     def _provider_table(self):
         """The voice order. Rows are placed at fixed positions, so a change of order alone slides them there; anything
@@ -1168,7 +1638,7 @@ class Console(tk.Tk):
         self.settings.save()
         self.stamp = self._stamp()
         running = reload_running(self.settings["port"])
-        talkback.log(f"console: settings saved, program {'reloaded' if running else 'not running'}")
+        talkback.note(f"console: settings saved, program {'reloaded' if running else 'not running'}")
         self.refresh()
 
     def edit_provider(self, entry):
@@ -1179,9 +1649,6 @@ class Console(tk.Tk):
 
     def change_voice(self, entry):
         VoiceDialog(self, entry).show()
-
-    def change_talkers(self):
-        TalkersDialog(self).show()
 
     def toggle_startup(self, wanted):
         """The switch moves at once; the shortcut is written on a thread, and snaps back if it could not be written."""
@@ -1204,8 +1671,12 @@ class Console(tk.Tk):
                 kind, wanted, ok = self.results.get_nowait()
             except queue.Empty:
                 break
+            if kind in ("voice", "hold"):
+                self.untold -= 1
             if kind == "voice" and not ok:
-                talkback.log("console: voice switched, program not running")
+                talkback.note("console: voice switched, program not running")
+            elif kind == "hold" and not ok:
+                self.hold_not_taken()
             elif kind == "startup" and not (ok and startup_enabled() == wanted):
                 self.startup_on.set(not wanted)
                 self.switch.set(not wanted)
@@ -1217,6 +1688,8 @@ class Console(tk.Tk):
                 self.desktop_switch.set(not wanted)
                 messagebox.showerror("The shortcut was not changed",
                                      "Agent Talkback could not write its shortcut on the desktop.", parent=self)
+            elif kind == "tailnet":
+                self.tailnet_answered(wanted, ok)
         self.after(120, self.drain)
 
     def install_packages(self):
@@ -1226,6 +1699,206 @@ class Console(tk.Tk):
                                        parent=self)
         subprocess.Popen([str(Path(sys.executable).with_name("python.exe")), "-m", "pip", "install",
                           "-r", str(requirements)], creationflags=0x00000010)
+
+
+# ── The list of agents ────────────────────────────────────────────────────────────────────────────
+
+class AgentList(Scroll):
+    """One row for each folder heard: a switch for whether it speaks, one for a custom voice, and the tray's voice menu
+    to choose it.
+
+    A row is kept as long as its folder is listed, and only one that shows something else is touched. Rows are placed at
+    heights of their own making, so rows that come or go and the view move in one step, and none in view jumps.
+    """
+
+    def __init__(self, parent, app):
+        super().__init__(parent, app.c, height=AGENTS_HEIGHT)
+        self.app, self.c = app, app.c
+        self.lines, self.order = {}, []              # talker id: its widgets; the ids from top to bottom
+        self.tip = self.tip_timer = None
+        self.empty = tk.Label(self.body, text="No agent folders yet. Your agents' folders are listed after their first "
+                                              "spoken replies.",
+                              bg=self.c["card"], fg=self.c["muted"], font=font(9), padx=18, pady=16)
+
+    def opened(self):
+        """The tab opens: from the top, the last heard first."""
+        self.order = []
+        self.canvas.yview_moveto(0)
+        self.follow(moved=True)
+
+    def follow(self, moved=False):
+        """Show the settings. Known rows keep their order and a new one goes on top. The view stays at the top when it
+        is there; else it goes along with the rows in it."""
+        rows = {row["id"]: row for row in talker_rows(self.app.settings)}
+        order = [key for key in rows if key not in self.order] + [key for key in self.order if key in rows]
+        top = self.canvas.canvasy(0)
+        seen = [(key, self.lines[key]["y"]) for key in self.order if key in rows and self.lines[key]["y"] >= top]
+        held, before = seen[0] if top > 0 and seen else (None, 0)
+        for key in [key for key, line in self.lines.items()
+                    if key not in rows or line["row"]["folder"] != rows[key]["folder"]]:
+            self.hide_tip()
+            self.lines.pop(key)["holder"].destroy()
+            moved = True
+        for key, row in rows.items():
+            if key not in self.lines:
+                self.lines[key] = self._line(row)
+            if self.lines[key]["row"] != row:
+                self._show(row)
+                moved = True
+        if moved or order != self.order:
+            self.order = order
+            self._arrange(held, before, top)
+
+    def _arrange(self, held, before, top):
+        """Put each row under the one before it, and the view where the row `held` stays as far below its edge."""
+        self.update_idletasks()                      # each row's height is known after this, and none has moved yet
+        height = 0
+        for number, key in enumerate(self.order):
+            line = self.lines[key]
+            line["divider"].configure(bg=self.c["line" if number else "card"])
+            if line["y"] != height:
+                line["y"] = height
+                line["holder"].place(x=0, y=height, relwidth=1)
+            height += line["holder"].winfo_reqheight()
+        if self.order:
+            self.empty.place_forget()
+        else:
+            self.empty.place(x=0, y=0)
+            height = self.empty.winfo_reqheight()
+        if held:
+            top += self.lines[held]["y"] - before
+        self.body.configure(height=height)
+        self.canvas.configure(scrollregion=(0, 0, self.canvas.winfo_width(), height))
+        self.canvas.yview_moveto(max(0, min(top, height - self.canvas.winfo_height())) / height)
+        self.update_idletasks()
+
+    def _line(self, row):
+        talker_id = row["id"]
+        holder = tk.Frame(self.body, bg=self.c["card"])
+        edge = divider(holder, self.c)
+        line = tk.Frame(holder, bg=self.c["card"], padx=18, pady=12)
+        line.pack(fill="x")
+        words = tk.Frame(line, bg=self.c["card"])
+        speaks = self._captioned_switch(line, "Active", row["speaks"],
+                                        lambda on: self.change(talker_id, speaks=on))
+        switch = self._captioned_switch(line, "Custom", row["on"], lambda on: self.toggle(talker_id, on))
+        selector = tk.Menubutton(line, bg=self.c["card"], fg=self.c["text"], activebackground=self.c["hover"],
+                                 activeforeground=self.c["text"], disabledforeground=self.c["muted"],
+                                 font=font(10), relief="flat", bd=0, highlightthickness=1,
+                                 highlightbackground=self.c["line"], width=34, anchor="w", padx=10, pady=5)
+        selector.pack(side="right", padx=(0, 10))
+        words.pack(side="left")
+        hint = row["folder"]
+        own_name = talkback.shown_name(row)                    # the same name a reply is announced with
+        parent_name = hint[:-len(own_name)].rstrip("/")
+        bold_font = tkfont.Font(font=font(11, "bold"))
+        small_font = tkfont.Font(font=font(9))
+        own_text = middle_cut(own_name, FOLDER_HINT_WIDTH, bold_font.measure)
+        folder = tk.Label(words, text=own_text, bg=self.c["card"], fg=self.c["text"], font=font(11, "bold"),
+                          justify="left")
+        folder.pack(anchor="w")
+        cut = own_text != own_name
+        if parent_name:
+            parent_text = middle_cut(parent_name, FOLDER_HINT_WIDTH, small_font.measure)
+            parent = tk.Label(words, text=parent_text, bg=self.c["card"], fg=self.c["muted"], font=font(9),
+                              justify="left")
+            parent.pack(anchor="w")
+            cut = cut or parent_text != parent_name
+        warning = tk.Label(words, text="", bg=self.c["card"], fg=self.c["warn"], font=font(9), justify="left",
+                           wraplength=190)
+        chosen = tk.StringVar()
+        selector.configure(menu=self._voice_menu(selector, talker_id, chosen))
+        self._bind_folder_tip(line, hint, cut)
+        return {"row": None, "y": None, "holder": holder, "divider": edge, "folder": folder, "speaks": speaks,
+                "switch": switch, "selector": selector, "chosen": chosen, "warning": warning}
+
+    def _bind_folder_tip(self, line, full, cut):
+        """A small tooltip with the full folder path when either line was cut in the middle."""
+        if not cut:
+            return
+
+        def show():
+            self.tip = tk.Toplevel(line)
+            self.tip.overrideredirect(True)
+            tk.Label(self.tip, text=full, bg=self.c["card"], fg=self.c["text"], font=font(9), padx=6, pady=3).pack()
+            self.tip.geometry(f"+{line.winfo_rootx()}+{line.winfo_rooty() + line.winfo_height()}")
+
+        def enter(_):
+            self.hide_tip()
+            self.tip_timer = self.after(500, show)
+
+        line.bind("<Enter>", enter)
+        line.bind("<Leave>", lambda event: self.hide_tip())
+
+    def hide_tip(self):
+        if self.tip_timer:
+            self.after_cancel(self.tip_timer)
+        if self.tip:
+            self.tip.destroy()
+        self.tip = self.tip_timer = None
+
+    def _captioned_switch(self, line, words, on, command):
+        """A switch with its name under it: a row has two, so neither can go unnamed."""
+        box = tk.Frame(line, bg=self.c["card"], width=96, height=44)
+        box.pack_propagate(False)                    # one width for both, so the switches line up down the rows
+        box.pack(side="right")
+        switch = Switch(box, self.c, on, command)
+        switch.pack()
+        tk.Label(box, text=words, bg=self.c["card"], fg=self.c["muted"], font=font(8)).pack()
+        return switch
+
+    def _voice_menu(self, selector, talker_id, chosen):
+        """Provider > model > voice, from the same `voice_menu()` the tray's menu is built from. It is filled each time
+        it opens: the providers and voices can have changed since."""
+        look = {"tearoff": 0, "font": font(10), "bg": self.c["card"], "fg": self.c["text"],
+                "activebackground": self.c["hover"], "activeforeground": self.c["text"], "selectcolor": self.c["text"]}
+
+        def fill():
+            menu.delete(0, "end")
+            for child in menu.winfo_children():
+                child.destroy()
+            for provider in talkback.voice_menu(self.app.settings):
+                models = tk.Menu(menu, **look)
+                for voice_set in provider["sets"]:
+                    voices = tk.Menu(models, **look)
+                    for voice in voice_set["voices"]:
+                        choice = {"source": provider["id"], "set": voice_set["name"], "voice": voice}
+                        voices.add_radiobutton(label=voice, variable=chosen,
+                                               value=json.dumps(choice, sort_keys=True),
+                                               command=lambda choice=choice: self.change(talker_id, voice=choice))
+                    models.add_cascade(label=voice_set["name"], menu=voices)
+                menu.add_cascade(label=provider["label"], menu=models)
+        menu = tk.Menu(selector, postcommand=fill, **look)
+        return menu
+
+    def _show(self, row):
+        """Bring one row up to date. The selector is greyed while the folder is off or its voice is automatic; a
+        folder that is off has its name greyed too."""
+        line = self.lines[row["id"]]
+        line["row"] = row
+        line["speaks"].set(row["speaks"])
+        line["folder"].configure(fg=self.c["text" if row["speaks"] else "muted"])
+        line["switch"].set(row["on"])
+        usable = row["on"] and row["speaks"]
+        line["chosen"].set(json.dumps(row["choice"], sort_keys=True))
+        line["selector"].configure(text=row["label"] + "  \u25be", state="normal" if usable else "disabled",
+                                   cursor="hand2" if usable else "arrow")
+        if row["lacking"]:
+            line["warning"].configure(text=f"{row['lacking']} is no longer available. Using the automatic voice.")
+            line["warning"].pack(anchor="w", pady=(2, 0))
+        else:
+            line["warning"].pack_forget()
+
+    def toggle(self, talker_id, on):
+        """On starts from the voice the folder has been speaking in; off hands it back to the automatic one."""
+        self.change(talker_id, voice=automatic_choice(self.app.settings, talker_id) if on else None)
+
+    def change(self, talker_id, **changes):
+        """Write it, and all of the window follows. A folder that is no longer listed loses its row instead."""
+        if self.app.settings.set_talker(talker_id, **changes):
+            self.app.save_and_reload()
+        else:
+            self.follow()
 
 
 # ── The dialogs ───────────────────────────────────────────────────────────────────────────────────
@@ -1252,7 +1925,7 @@ class Dialog(tk.Toplevel):
         over = self.over
         x = over.winfo_rootx() + (over.winfo_width() - self.width) // 2
         y = over.winfo_rooty() + (over.winfo_height() - self.height) // 3
-        self.geometry(f"{self.width}x{self.height}+{max(x, 0)}+{max(y, 0)}")
+        place(self, f"{self.width}x{self.height}+{max(x, 0)}+{max(y, 0)}")
         dark_title_bar(self, self.c is DARK)
         self.wait_window(self)
 
@@ -1275,8 +1948,8 @@ class Dialog(tk.Toplevel):
         """One line under the content: what just happened, or why not."""
         self.note.configure(text=words, fg=self.c["bad"] if bad else self.c["good"])
 
-    def footer(self, buttons, note_label=False):
-        bar = tk.Frame(self, bg=self.c["bg"], padx=22, pady=16)
+    def footer(self, buttons, note_label=False, parent=None):
+        bar = tk.Frame(parent or self, bg=self.c["bg"], padx=22, pady=16)
         bar.pack(fill="x", side="bottom")
         for text, command, kind in reversed(buttons):  # the last one listed is the rightmost
             button(bar, text, command, self.c, kind, background=self.c["bg"]).pack(side="right", padx=(8, 0))
@@ -1710,7 +2383,7 @@ class VoicePanel(tk.Frame):
                 found = fetch_voices(entry, model, key)
                 self.news.put(("list", token, found, saved, ""))
             except Exception as error:
-                talkback.log(f"console: no voice list from {entry['id']} ({talkback._error_name(error)})")
+                talkback.note(f"console: no voice list from {entry['id']} ({talkback._error_name(error)})")
                 why = str(error) if isinstance(error, talkback.TalkbackError) else \
                     LIST_FAILED if saved else NO_LIST
                 self.news.put(("list", token, None, saved, why))
@@ -1979,184 +2652,121 @@ class VoiceDialog(Dialog):
             self.panel.render()
 
 
-class TalkersDialog(Dialog):
-    """One row per folder heard: a switch for whether it speaks, one for a custom voice, and the tray's voice menu
-    to choose it.
-
-    A change redraws only its own row, so no row jumps.
-    """
+class ComputerDialog(Dialog):
+    """Add a computer: four steps, in any order, each with a tick that comes by itself."""
 
     def __init__(self, app):
-        super().__init__(app, "Voices by Agent", 700, 620)
-        self.head("Voices by Agent", "Your agents' folders are listed after their first spoken replies. Toggle to turn "
-                                     "on a custom voice for a folder. Switch Active off to silence one.")
-        self.footer([("Done", self.destroy, "ghost")], note_label=True)
-        holder = card(self, self.c)
-        holder.pack(fill="both", expand=True, padx=22)
-        switch = app._switch_row(holder, "Reads Agent Names before talkback",
-                                 "Your agent's names are as registered in the list below.",
-                                 app.settings["say_names"], self.say_names)
-        switch.pack_configure(padx=(0, Scroll.THUMB + 31))    # over the Active switches of the rows
-        self.names_switch = switch
-        divider(holder, self.c)
-        self.rows = Scroll(holder, self.c, height=self.height - 262)
-        self.rows.pack(fill="both", expand=True)
-        self.rows.body.grid_columnconfigure(0, weight=1)
-        self.bind("<MouseWheel>", self.rows.scroll)  # the wheel works over a row's own widgets too
-        self.lines = {}                              # talker id: its widgets
-        self.render()
+        super().__init__(app, "Add a computer", 680, None)
+        self.head("Add a computer")
+        self.before = None           # the ids of the devices that spoke before this dialog; None until they can be read
+        self.found = self.copied = False         # steps 2 and 3
+        self.connected = ""                      # step 4: the name of the computer that spoke
+        self.switched = False                    # Tailscale devices was seen on: from then on it is left alone
+        self.steps = self.drawn = None
+        self.bind("<Destroy>", self.closed)
+        app.adding = self
+        self.look()
 
-    def say_names(self, wanted):
-        """Move at once, then write it and tell the running program, as the main window's switches do."""
-        self.names_switch.set(wanted)
-        self.app._save_and_reload("say_names", wanted)
+    def look(self):
+        """Every few seconds: what is new, and one question to Tailscale unless one is still open."""
+        self.follow()
+        if self.app.asked == self.app.answered:
+            self.app.ask_tailnet()
+        self.timer = self.after(STEPS_EVERY, self.look)
 
-    def render(self):
-        self.rows.clear()
-        self.lines = {}
-        rows = talker_rows(self.app.settings)
-        if not rows:
-            tk.Label(self.rows.body, text="No agent folders yet.", bg=self.c["card"], fg=self.c["muted"],
-                     font=font(9), padx=18, pady=16).grid(row=0, column=0, sticky="w")
-        for number, row in enumerate(rows):
-            self.lines[row["id"]] = self._line(number, row)
-            self._show(row)
+    def follow(self):
+        """Tick what is done by now. The window calls this too, at each answer of Tailscale."""
+        self.switch_on()
+        try:
+            devices = talkback.read_devices()
+        except (OSError, ValueError):            # the program deals with that at the next request
+            devices = None
+        if self.before is None and devices is not None:
+            self.before = set(devices)
+        if self.before is not None:
+            new = [row["name"] for device_id, row in (devices or {}).items() if device_id not in self.before]
+            self.connected = self.connected or next(iter(new), "")
+            listed = self.app.tailnet.computers if self.app.tailnet else frozenset()
+            self.found = self.found or bool(self.connected or listed - self.before)
+        self.draw()
 
-    def _line(self, number, row):
-        talker_id = row["id"]
-        holder = tk.Frame(self.rows.body, bg=self.c["card"])
-        holder.grid(row=number, column=0, sticky="ew")
-        if number:                                   # inset on the left by what the scroll thumb takes on the right
-            divider(holder, self.c).pack_configure(padx=(Scroll.THUMB + 10, 0))
-        line = tk.Frame(holder, bg=self.c["card"], padx=18, pady=14)
-        line.pack(fill="x")
-        words = tk.Frame(line, bg=self.c["card"])
-        speaks = self._captioned_switch(line, "Active", row["speaks"],
-                                        lambda on: self.change(talker_id, speaks=on))
-        switch = self._captioned_switch(line, "Custom", row["on"], lambda on: self.toggle(talker_id, on))
-        selector = tk.Menubutton(line, bg=self.c["card"], fg=self.c["text"], activebackground=self.c["hover"],
-                                 activeforeground=self.c["text"], disabledforeground=self.c["muted"],
-                                 font=font(10), relief="flat", bd=0, highlightthickness=1,
-                                 highlightbackground=self.c["line"], width=28, anchor="w", padx=10, pady=5)
-        selector.pack(side="right", padx=(0, 4))
-        words.pack(side="left")
-        hint = row["folder"]
-        own_name = talkback.shown_name(row)                    # the same name a reply is announced with
-        parent_name = hint[:-len(own_name)].rstrip("/")
-        bold_font = tkfont.Font(font=font(11, "bold"))
-        small_font = tkfont.Font(font=font(9))
-        own_text = middle_cut(own_name, FOLDER_HINT_WIDTH, bold_font.measure)
-        folder = tk.Label(words, text=own_text, bg=self.c["card"], fg=self.c["text"], font=font(11, "bold"),
-                          justify="left")
-        folder.pack(anchor="w")
-        parent = None
-        cut = own_text != own_name
-        if parent_name:
-            parent_text = middle_cut(parent_name, FOLDER_HINT_WIDTH, small_font.measure)
-            parent = tk.Label(words, text=parent_text, bg=self.c["card"], fg=self.c["muted"], font=font(9),
-                              justify="left")
-            parent.pack(anchor="w")
-            cut = cut or parent_text != parent_name
-        warning = tk.Label(words, text="", bg=self.c["card"], fg=self.c["warn"], font=font(9), justify="left",
-                           wraplength=190)
-        chosen = tk.StringVar()
-        selector.configure(menu=self._voice_cascade(selector, talker_id, chosen))
-        self._bind_folder_tip(line, hint, cut)
-        return {"folder": folder, "parent": parent, "speaks": speaks, "switch": switch, "selector": selector,
-                "chosen": chosen, "warning": warning}
+    def switch_on(self):
+        """Tailscale devices goes on once, by a click on its switch. That click can come to nothing, so it is made again
+        until the setting is on. After that the program can switch it off for a reason, and it stays off."""
+        if self.app.settings["tailscale_devices"]:
+            self.switched = True
+        elif not self.switched and self.app.tailnet and self.app.asked == self.app.answered:
+            self.app.toggle_devices(True)
 
-    def _bind_folder_tip(self, row, full, cut):
-        """A small tooltip with the full folder path when either line was cut in the middle."""
-        if not cut:
+    def copy_setup(self):
+        self.app.copy_setup()
+        self.copied = True
+        self.draw()
+
+    def draw(self):
+        """The steps and the button under them, drawn again only when they should show something else."""
+        name = self.app.tailnet.short if self.app.tailnet else ""
+        missing = self.app.answered > 0 and not name
+        shown = (name, missing, self.found, self.copied, self.connected)
+        if shown == self.drawn:
             return
-        state = {"tip": None, "after": None}
+        self.drawn = shown
+        if self.steps:
+            self.steps.destroy()
+        self.steps = tk.Frame(self, bg=self.c["bg"])
+        self.steps.pack(fill="x")
+        rows = (("Tailscale is not running on this PC" if missing else "Tailscale runs on this PC", name, bool(name),
+                 ("Get Tailscale", lambda: webbrowser.open(TAILSCALE_DOWNLOAD)) if missing else None),
+                ("Install Tailscale on the other computer and sign in with the same account", "", self.found,
+                 ("Copy link", lambda: self.app.copy(TAILSCALE_DOWNLOAD))),
+                ("Copy the setup, then paste it to an AI agent on the other computer", "", self.copied,
+                 ("Copied" if self.copied else "Copy setup", self.copy_setup) if name else None),
+                ("Ask that agent anything",
+                 f"{self.connected} is connected" if self.connected else "You hear its reply here",
+                 bool(self.connected), None))
+        following = next((number for number, row in enumerate(rows, start=1) if not row[2]), None)
+        for number, row in enumerate(rows, start=1):
+            self._step(number, *row, stands_out=number == following)
+        self.footer([("Close", self.destroy, "ghost") if following else ("Done", self.destroy, "accent")],
+                    parent=self.steps)
+        self.refit()
 
-        def show():
-            if state["tip"]:
-                return
-            tip = tk.Toplevel(row)
-            tip.overrideredirect(True)
-            tk.Label(tip, text=full, bg=self.c["card"], fg=self.c["text"], font=font(9), padx=6, pady=3).pack()
-            tip.geometry(f"+{row.winfo_rootx()}+{row.winfo_rooty() + row.winfo_height()}")
-            state["tip"] = tip
+    def _step(self, number, words, small, done, action, stands_out):
+        """One step: its number in a ring, or its tick, then its words and what can be clicked for it."""
+        line = tk.Frame(self.steps, bg=self.c["bg"], padx=26, pady=12)
+        line.pack(fill="x")
+        dot = tk.Canvas(line, width=34, height=34, bg=self.c["bg"], highlightthickness=0)
+        dot.pack(side="left", anchor="n", padx=(0, 16))
+        dot.create_oval(2, 2, 31, 31, width=2, fill=self.c["accent" if done else "bg"],
+                        outline=self.c["accent" if done or stands_out else "muted"])
+        dot.create_text(17, 17, text="\u2713" if done else str(number), font=font(11, "bold"),
+                        fill=self.c["bg" if done else "text" if stands_out else "muted"])
+        room = self.width - 2 * 26 - (34 + 16) - 4      # what the edges, the ring and a label's border leave
+        if action:
+            pressed = button(line, *action, self.c, "ghost" if done else "accent", background=self.c["bg"])
+            pressed.pack(side="right", anchor="n", padx=(16, 0))
+            room -= pressed.winfo_reqwidth() + 16
+        text = tk.Frame(line, bg=self.c["bg"])
+        text.pack(side="left", fill="x", expand=True)
+        tk.Label(text, text=words, bg=self.c["bg"], fg=self.c["text"], font=font(11, "bold"), justify="left",
+                 wraplength=wrap_width(words, room, tkfont.Font(font=font(11, "bold")).measure),
+                 padx=0).pack(anchor="w", pady=(5, 0))
+        if small:
+            tk.Label(text, text=small, bg=self.c["bg"], fg=self.c["accent" if done else "muted"], font=font(10),
+                     justify="left", wraplength=wrap_width(small, room, tkfont.Font(font=font(10)).measure),
+                     padx=0).pack(anchor="w", pady=(2, 0))
 
-        def enter(_):
-            state["after"] = row.after(500, show)
-
-        def leave(_):
-            if state["after"]:
-                row.after_cancel(state["after"])
-                state["after"] = None
-            if state["tip"]:
-                state["tip"].destroy()
-                state["tip"] = None
-
-        row.bind("<Enter>", enter)
-        row.bind("<Leave>", leave)
-
-    def _captioned_switch(self, line, words, on, command):
-        """A switch with its name under it: a row has two, so neither can go unnamed."""
-        box = tk.Frame(line, bg=self.c["card"], width=88, height=44)
-        box.pack_propagate(False)                    # one width for both, so the switches line up down the rows
-        box.pack(side="right")
-        switch = Switch(box, self.c, on, command)
-        switch.pack()
-        tk.Label(box, text=words, bg=self.c["card"], fg=self.c["muted"], font=font(8)).pack()
-        return switch
-
-    def _voice_cascade(self, selector, talker_id, chosen):
-        """Provider > model > voice, from the same `voice_menu()` the tray's menu is built from."""
-        look = {"tearoff": 0, "font": font(10), "bg": self.c["card"], "fg": self.c["text"],
-                "activebackground": self.c["hover"], "activeforeground": self.c["text"], "selectcolor": self.c["text"]}
-        menu = tk.Menu(selector, **look)
-        for provider in talkback.voice_menu(self.app.settings):
-            models = tk.Menu(menu, **look)
-            for voice_set in provider["sets"]:
-                voices = tk.Menu(models, **look)
-                for voice in voice_set["voices"]:
-                    choice = {"source": provider["id"], "set": voice_set["name"], "voice": voice}
-                    voices.add_radiobutton(label=voice, variable=chosen,
-                                           value=json.dumps(choice, sort_keys=True),
-                                           command=lambda choice=choice: self.change(talker_id, voice=choice))
-                models.add_cascade(label=voice_set["name"], menu=voices)
-            menu.add_cascade(label=provider["label"], menu=models)
-        return menu
-
-    def _show(self, row):
-        """Bring one row up to date. The selector is greyed while the folder is off or its voice is automatic; a
-        folder that is off has its name greyed too."""
-        line = self.lines[row["id"]]
-        line["speaks"].set(row["speaks"])
-        line["folder"].configure(fg=self.c["text" if row["speaks"] else "muted"])
-        line["switch"].set(row["on"])
-        usable = row["on"] and row["speaks"]
-        line["chosen"].set(json.dumps(row["choice"], sort_keys=True))
-        line["selector"].configure(text=row["label"] + "  \u25be", state="normal" if usable else "disabled",
-                                   cursor="hand2" if usable else "arrow")
-        if row["lacking"]:
-            line["warning"].configure(text=f"{row['lacking']} is no longer available. Using the automatic voice.")
-            line["warning"].pack(anchor="w", pady=(2, 0))
-        else:
-            line["warning"].pack_forget()
-
-    def toggle(self, talker_id, on):
-        """On starts from the voice the folder has been speaking in; off hands it back to the automatic one."""
-        self.change(talker_id, voice=automatic_choice(self.app.settings, talker_id) if on else None)
-
-    def change(self, talker_id, **changes):
-        if not self.app.settings.set_talker(talker_id, **changes):
-            self.render()
-            return self.message("That folder is no longer listed.", bad=True)
-        self.app.save_and_reload()
-        self._show(next(row for row in talker_rows(self.app.settings) if row["id"] == talker_id))
-        self.message("Saved.")
+    def closed(self, event):
+        if event.widget is self:
+            self.after_cancel(self.timer)
+            self.app.adding = None
 
 
 def main():
     try:
         window = Console()
     except talkback.OlderRunning as older:
-        talkback.log("console: an older copy is running and could not be closed; settings.json was not touched")
+        talkback.note("console: an older copy is running and could not be closed; settings.json was not touched")
         talkback.notice(str(older))
         return
     window.mainloop()
@@ -2166,5 +2776,5 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as e:
-        talkback.log(f"console stopped: {e!r}")
+        talkback.note(f"console stopped: {e!r}")
         raise

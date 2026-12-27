@@ -181,10 +181,13 @@
         if ($env:TALKBACK_NO_START -ne '1') {
             # a first start writes settings.json: without it nobody has heard the first reply, not even after a failed try
             $heard = Test-Path -LiteralPath "$dir\settings.json"
-            # fetched now, or the first reply would be silent while it downloads
-            Say 'Downloading the voice (about 72 MB, once)...'
+            # fetched now, or the first reply would be silent while it downloads; an update has it already and says nothing
+            $fetch = 'import talkback
+if any(not path.is_file() for path, _ in talkback._local_files()):
+    print(''Downloading the voice (about 72 MB, once)...'', flush=True)
+    talkback.fetch_local_voice()'
             Push-Location -LiteralPath $dir
-            try { & $venvPython -c 'import talkback; talkback.fetch_local_voice()' } finally { Pop-Location }
+            try { & $venvPython -c $fetch } finally { Pop-Location }
             if ($LASTEXITCODE -ne 0) { Say 'The voice did not download (the message is above). Talkback tries again at your first reply.' }
             Start-Talkback $dir $(if ($heard) { $updateReply } else { $firstReply }) (-not $heard)
         }

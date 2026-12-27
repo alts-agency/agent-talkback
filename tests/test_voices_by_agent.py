@@ -404,7 +404,7 @@ class Spoken(SettingsFile):
 
 
 class SaysTheName(SettingsFile):
-    """The talker's name, as Voices by Agent holds it, is a sentence of its own before the reply."""
+    """The talker's name, as the tab Agents holds it, is a sentence of its own before the reply."""
 
     REPLY = "**In short:** The build is green again. **From you:** Nothing."
 
@@ -463,6 +463,82 @@ class SaysTheName(SettingsFile):
         log = (self.dir / "talkback.log").read_text(encoding="utf-8")
         self.assertIn(f"{len(self.plain())} of {len(self.REPLY)} chars", log)
         self.assertNotIn("Unmistakable", log)
+
+    def heard(self, reply, folder="alts/talkback", name="talkback", **extra):
+        """The words that reach the voice for this reply, through the real queue."""
+        settings, texts = self.config(**extra), []
+        with mock.patch.multiple(talkback, play=lambda *args: "ended", audio_sessions=lambda: [], _com_init=lambda: None,
+                                 openai_to_file=lambda text, *a, **k: texts.append(text)):
+            speaker = talkback.Speaker(settings)
+            speaker.items.put({"text": reply, "source": "test", "talker": talker(name=name, folder=folder)})
+            queued = speaker.items.get()        # SystemExit ends the endless loop after the one item
+            with mock.patch.object(speaker.items, "get", side_effect=[queued, SystemExit]), \
+                    self.assertRaises(SystemExit):
+                speaker.run()
+        (text,) = texts
+        return text
+
+    def test_a_reply_that_begins_with_its_agents_name_gets_no_second_one(self):
+        # A spaced dash is said as a comma, in every reply.
+        self.assertEqual(self.heard("**In short:** Talkback - The audit is done."), "Talkback, The audit is done.")
+        self.assertEqual(self.heard("**In short:** BuffBuy - The app is out.", "alts/margincheck", "BuffBuy"),
+                         "BuffBuy, The app is out.")
+        log = (self.dir / "talkback.log").read_text(encoding="utf-8")
+        for word in ("audit", "BuffBuy", "margincheck", "The app"):
+            self.assertNotIn(word, log)
+
+    def test_a_reply_without_its_name_or_that_only_begins_a_sentence_with_it_gets_it(self):
+        for said in ("The audit is done.", "Talkback now speaks on Mac.", "Talkback, as of today, speaks on Mac.",
+                     "Talkback.py is fixed.", "Talkback:8080 is taken.", "Talkback-server - it runs again.",
+                     "Talkbacks: two of them run.", "Talkback -now- speaks."):
+            self.assertEqual(self.heard(f"**In short:** {said}"), "talkback. " + said.replace(" - ", ", "), said)
+
+    def test_with_names_off_every_reply_is_as_it_was_written(self):
+        for said in ("Talkback: The audit is done.", "The audit is done."):
+            self.assertEqual(self.heard(f"**In short:** {said}", say_names=False), said)
+
+    def test_the_ways_an_agent_writes_its_own_name(self):
+        for folder, name, reply in (
+                ("alts/web_shop.app", "x", "Web-Shop App: The build is green."),
+                ("alts/web-shop", "x", "**web shop** \u2014 The build is green."),
+                ("alts/web-shop", "x", "**In short:** `web-shop` \u2013 The build is green."),
+                ("alts/web-shop", "x", "> **In short:** **WebShop.** The build is green."),
+                ("alts/web-shop", "x", "Webshop -- The build is green.\n\n" + "More of it. " * 90),
+                ("alts/web-shop", "x", "Web-shop -\nThe build is green."),
+                ("alts/Shop - Copy", "x", "Shop - Copy - The build is green."),
+                ("alts/json-api", "x", "JSON API: The build is green."),
+                ("alts/c++ (new)", "x", "C++ (new): The build is green."),
+                ("alts/cafe\u0301", "x", "Caf\u00c9 : The build is green."),
+                ("", "Ren", "Ren. The build is green.")):
+            text = self.heard(reply, folder, name)
+            self.assertEqual(text, talkback.what_to_say(reply)[0], reply)
+
+    def test_a_dash_inside_the_bold_or_italics_counts(self):
+        for lead in ("**Talkback -**", "**Talkback \u2014**", "**Talkback \u2013**", "*Talkback -*", "Talkback **-**",
+                     "__Talkback -__"):
+            self.assertEqual(self.heard(f"**In short:** {lead} The audit is done."), "Talkback, The audit is done.", lead)
+        self.assertEqual(self.heard("**Talkback --** The audit is done."), "Talkback -- The audit is done.")
+
+    def test_at_the_length_limit_the_words_that_are_said_are_the_ones_judged(self):
+        for head, short, long in (
+                ("# Talkback: report - now\n\nThe audit - is done.\n\n", "Talkback: report, now",
+                 "talkback. The audit, is done."),
+                ("# Weekly report\n\nTalkback - The audit is done.\n\n", "talkback. Weekly report",
+                 "Talkback, The audit is done.")):
+            for length in range(talkback.MAX_CHARS - 3, talkback.MAX_CHARS + 5):
+                text = self.heard(head + "x" * (length - len(head)))
+                self.assertEqual(text.split("\n")[0], short if length <= talkback.MAX_CHARS else long, length)
+
+    def test_a_name_that_speech_respells_counts_in_any_capitals(self):
+        for folder, written in (("F2F", "f2f"), ("f2f", "F2F"), ("F2F-json", "f2f-JSON"), ("JSON_tools", "json tools"),
+                                ("json_tools", "JSON-tools"), ("pr-api", "PR api")):
+            reply = f"**In short:** {written}: The audit is done."
+            self.assertEqual(self.heard(reply, "alts/" + folder), talkback.what_to_say(reply)[0], folder)
+
+    def test_a_name_from_its_row_counts_and_one_of_only_dots_does_not(self):
+        rows = {A: row(name="Store keeper", folder="alts/margincheck")}
+        self.assertEqual(self.heard("Storekeeper: The app is out.", talkers=rows), "Storekeeper: The app is out.")
+        self.assertEqual(self.heard("... The app is out.", "", "..."), "... ... The app is out.")
 
 
 class ConsoleSaves(SettingsFile):
@@ -548,13 +624,17 @@ class ConsoleSaves(SettingsFile):
         self.assertIn("Third", [entry["label"] for entry in self.saved()["sources"]])
 
     def test_the_agent_name_switch(self):
-        dialog = mock.Mock(app=self.app)
-        console.TalkersDialog.say_names(dialog, False)
+        console.Console.toggle_names(self.app, False)
         self.assertFalse(self.saved()["say_names"])
 
     def test_the_speaking_switch(self):
         console.Console.toggle_speaking(self.app, False)
         self.assertFalse(self.saved()["enabled"])
+
+    def test_the_hold_switch(self):
+        self.app.hold_switch.faded = False
+        console.Console.toggle_hold(self.app, True)
+        self.assertTrue(self.saved()["hold"])
 
     def test_both_sliders(self):
         console.Console.set_volume(self.app, 50)
@@ -566,7 +646,7 @@ class ConsoleSaves(SettingsFile):
 
 
 class ConsoleRows(SettingsFile):
-    """What the Voices by Agent dialog shows."""
+    """What the list on the tab Agents shows."""
 
     def config(self, talkers):
         return self.settings({"version": talkback.SETTINGS_VERSION,

@@ -1,4 +1,4 @@
-"""send.py reads the reply from each agent's hook. No test starts Talkback or opens a socket.
+"""send.py reads the reply from each agent's hook. No test starts Talkback or leaves 127.0.0.1.
 
     python -m unittest discover -s tests -v
 """
@@ -6,15 +6,22 @@ import base64
 import io
 import json
 import os
+import shutil
+import socket
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import send  # noqa: E402
+from serving import serve  # noqa: E402
 
 
 class Hooks(unittest.TestCase):
@@ -226,3 +233,235 @@ class AnyAgent(unittest.TestCase):
     def test_nothing_usable_is_nothing(self):
         self.assertEqual(send.reply_text('{"session_id": "abc", "cwd": "C:/x"}'), "")
         self.assertEqual(send.reply_text("[1, 2]"), "")
+
+
+# Runs the copy of send.py named first as a hook would, except that a program it starts is noted and refused.
+HOOK = """
+import runpy, sys, argparse, base64, http.client, subprocess, urllib.request, uuid, pathlib
+def refused(*args, **kwargs):
+    open("started", "w").close()
+    raise OSError("nothing may be started")
+subprocess.run = subprocess.Popen = refused
+sys.argv = sys.argv[1:]
+sys.platform = sys.argv.pop(1)
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+class Address(unittest.TestCase):
+    """With an `address` beside it, send.py posts there, once, and starts nothing whatever comes back. `port` is a dead
+    one, so a send.py that missed the address would not reach a Talkback in use."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.program, self.project = Path(folder.name) / "program", Path(folder.name) / "shop"
+        self.program.mkdir()
+        self.project.mkdir()
+        shutil.copy(send.__file__, self.program / "send.py")
+
+    def server(self, status=202, headers=()):
+        """(port, the requests it got as (method, path, content type, body))."""
+        got = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def answer(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                got.append((self.command, self.path, self.headers["Content-Type"], body))
+                self.send_response(status)
+                for header in headers:
+                    self.send_header(*header)
+                self.end_headers()
+
+            do_GET = do_POST = do_CONNECT = answer
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        serve(self, server)
+        return server.server_address[1], got
+
+    def raw_port(self, listening=True, drip=b""):
+        """A port that takes a connection and says nothing, or `drip` a byte at a time; or one nobody listens on."""
+        sock, over = socket.socket(), threading.Event()
+        sock.bind(("127.0.0.1", 0))
+        self.addCleanup(sock.close)
+        self.addCleanup(over.set)
+
+        def talk():
+            try:
+                with sock.accept()[0] as client:
+                    for byte in drip:
+                        client.sendall(bytes([byte]))
+                        if over.wait(0.5):
+                            return
+                    over.wait(30)
+            except OSError:                       # the sender gave up, or the test is over
+                pass
+
+        if listening:
+            sock.listen()
+            threading.Thread(target=talk, daemon=True).start()
+        return sock.getsockname()[1]
+
+    def hook(self, address, *argv, encoding="utf-8", env=None, platform=sys.platform):
+        """Run send.py as a hook does: silent, exit code 0, nothing started. Returns the seconds it took."""
+        (self.program / "settings.json").write_text(json.dumps({"address": address, "port": 9}), encoding=encoding)
+        took, started = self.turn(*argv, env=env, platform=platform)
+        self.assertFalse(started, address)
+        return took
+
+    def turn(self, *argv, env=None, platform=sys.platform):
+        """Run send.py as a hook does, with the settings.json that is there: (the seconds it took, if it started one)."""
+        clean = {key: value for key, value in os.environ.items() if key not in ("TALKBACK_QUIET", "CLAUDE_PROJECT_DIR")}
+        began = time.monotonic()
+        ran = subprocess.run([sys.executable, "-c", HOOK, str(self.program / "send.py"), platform, *argv],
+                             input=b"{}", capture_output=True, cwd=self.project, env={**clean, **(env or {})}, timeout=30)
+        took = time.monotonic() - began
+        self.assertEqual((ran.returncode, ran.stdout, ran.stderr), (0, b"", b""))
+        return took, (self.project / "started").exists()
+
+    def usual_port(self):
+        """What reaches the usual port: a spare one in this copy, never that of a Talkback in use."""
+        port, got = self.server()
+        code = (self.program / "send.py").read_text(encoding="utf-8")
+        self.assertIn("\nPORT = 47800\n", code)
+        (self.program / "send.py").write_text(code.replace("\nPORT = 47800\n", f"\nPORT = {port}\n"), encoding="utf-8")
+        return got
+
+    def unreadable(self):
+        """Each kind of settings.json that cannot be read, put in place one after the other."""
+        path, good = self.program / "settings.json", '{"address": "http://127.0.0.1:9"}'
+        for content in (good.replace("}", ",}").encode(), good.replace("}", ",}").encode("utf-16"), b"",
+                        good.encode("utf-16")[:-1], '{"address": "http://caf\u00e9:9"}'.encode("cp1252"), b"[]",
+                        good.replace('"', "'").encode()):
+            path.write_bytes(content)
+            yield content
+        path.unlink()
+        path.mkdir()                              # there, and not to be opened
+        yield "a folder"
+
+    def assert_reply(self, got, text="The build is green."):
+        [(method, path, kind, body)] = got
+        body = json.loads(body)
+        self.assertEqual((method, path, kind), ("POST", "/say", "application/json"))
+        self.assertEqual((body["text"], body["source"], body["talker"]["name"]), (text, "claude", "shop"))
+        return body
+
+    def test_a_reply_arrives_with_its_talker(self):
+        port, got = self.server()
+        self.hook(f"http://127.0.0.1:{port}", "--source", "claude", "--text", "The build is green.")
+        self.assertNotIn("waiting", self.assert_reply(got))
+
+    def test_a_waiting_notice_arrives_with_no_text(self):
+        port, got = self.server()
+        self.hook(f"http://127.0.0.1:{port}", "--source", "claude", "--waiting")
+        self.assertIs(self.assert_reply(got, "")["waiting"], True)
+
+    def test_a_trailing_slash_and_a_byte_order_mark_change_nothing(self):
+        port, got = self.server()
+        self.hook(f"http://127.0.0.1:{port}/", "--source", "claude", "--text", "The build is green.",
+                  encoding="utf-8-sig")
+        self.assert_reply(got)
+
+    def test_a_file_written_by_powershell_is_read(self):
+        self.usual_port()
+        for mark, encoding in ((b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be")):
+            port, got = self.server()
+            (self.program / "settings.json").write_bytes(
+                mark + f'{{"address": "http://127.0.0.1:{port}"}}\r\n'.encode(encoding))
+            _, started = self.turn("--source", "claude", "--text", "The build is green.")
+            self.assertFalse(started, encoding)
+            self.assert_reply(got)
+
+    def test_an_unreadable_file_on_another_computer_starts_and_sends_nothing(self):
+        got = self.usual_port()
+        for content in self.unreadable():
+            took, started = self.turn("--text", "Done.")
+            self.assertFalse(started, content)
+            self.assertLess(took, 4, content)
+            self.assertEqual(got, [], content)
+
+    def test_an_unreadable_file_on_the_pc_that_speaks_uses_the_usual_port(self):
+        (self.program / "talkback.py").write_text("")
+        got = self.usual_port()
+        for content in self.unreadable():
+            _, started = self.turn("--source", "claude", "--text", "The build is green.")
+            self.assertFalse(started, content)
+            self.assert_reply(got)
+            got.clear()
+
+    def test_talkback_is_still_started_on_the_pc_that_speaks_and_with_no_or_a_good_file(self):
+        dead = self.raw_port(listening=False)
+        for name, content, beside in (("broken", "{,}", True), ("none", None, False), ("good", '{"volume": 50}', False)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as folder:
+                if content:
+                    (Path(folder) / "settings.json").write_text(content)
+                if beside:
+                    (Path(folder) / "talkback.py").write_text("")
+                with mock.patch.object(send, "HERE", Path(folder)), mock.patch.object(send, "PORT", dead), \
+                        mock.patch.object(send, "start_talkback", side_effect=InterruptedError) as start, \
+                        self.assertRaises(InterruptedError):
+                    send.deliver("Done.")
+                start.assert_called_once()
+
+    def test_the_reply_follows_talkback_to_the_port_it_starts_on(self):
+        """Talkback cannot read UTF-16: it puts the file aside and starts on its usual port."""
+        port, got = self.server()
+        path = self.program / "settings.json"
+        path.write_text(json.dumps({"port": self.raw_port(listening=False)}), encoding="utf-16")
+        with mock.patch.object(send, "HERE", self.program), mock.patch.object(send, "PORT", port), \
+                mock.patch.object(send, "start_talkback", side_effect=path.unlink):
+            self.assertTrue(send.deliver("Done."))
+        self.assertEqual(len(got), 1)
+
+    def test_nobody_who_answers_holds_the_agent_up(self):
+        for name, port in (("silent", self.raw_port()), ("slow", self.raw_port(drip=b"HTTP/1.1 202 Accepted")),
+                           ("nobody", self.raw_port(listening=False))):
+            with self.subTest(name):
+                self.assertTrue(any(self.hook(f"http://127.0.0.1:{port}", "--text", "Done.") < 4       # a busy PC can
+                                    for _ in range(3)))                         # hold up one try, not each
+
+    def test_a_slow_name_lookup_does_not_hold_the_agent_up(self):
+        over = threading.Event()
+        self.addCleanup(over.set)
+        with mock.patch.object(send, "ADDRESS_SECONDS", 0.2), \
+                mock.patch.object(socket, "getaddrinfo", side_effect=lambda *args, **kwargs: over.wait(10) and []):
+            began = time.monotonic()
+            self.assertFalse(send.post_to_address("http://asleep.example:1", b"{}"))
+            self.assertLess(time.monotonic() - began, 2)
+
+    def test_a_refusal_or_a_broken_address_is_silent(self):
+        for status in (403, 502):
+            port, got = self.server(status)
+            self.hook(f"http://127.0.0.1:{port}", "--text", "Done.")
+            self.assertEqual(len(got), 1, status)
+        for address in ("nonsense", "file:///x", "http://", "http://x:port", 5):
+            self.hook(address, "--text", "Done.")
+
+    def test_deliver_is_true_only_when_the_reply_was_taken_and_never_starts_talkback(self):
+        elsewhere, followed = self.server()
+        redirect = self.server(302, [("Location", f"http://127.0.0.1:{elsewhere}/")])[0]
+        ports = {202: self.server()[0], 403: self.server(403)[0], 502: self.server(502)[0], 302: redirect,
+                 None: self.raw_port(listening=False)}
+        for status, port in ports.items():
+            (self.program / "settings.json").write_text(json.dumps({"address": f"http://127.0.0.1:{port}", "port": 9}))
+            with mock.patch.object(send, "HERE", self.program), mock.patch.object(send, "start_talkback") as start:
+                self.assertIs(send.deliver("Done."), status == 202, status)
+            start.assert_not_called()
+        self.assertEqual(followed, [])
+
+    def test_a_proxy_never_sees_the_reply(self):
+        port, got = self.server()
+        proxy, seen = self.server()
+        proxies = {name: f"http://127.0.0.1:{proxy}" for name in ("HTTP_PROXY", "ALL_PROXY")}
+        self.hook(f"http://127.0.0.1:{port}", "--source", "claude", "--text", "The build is green.",
+                  env={**proxies, "NO_PROXY": ""})
+        self.assert_reply(got)
+        self.assertEqual(seen, [])
+
+    def test_it_works_where_there_is_no_windows(self):
+        port, got = self.server()
+        self.hook(f"http://127.0.0.1:{port}", "--source", "claude", "--text", "The build is green.", platform="darwin")
+        self.assert_reply(got)

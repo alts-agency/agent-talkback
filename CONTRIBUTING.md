@@ -16,8 +16,12 @@ expected, and paste the last lines of `talkback.log`. The log never holds your r
 4. Run the checks. No test makes a sound:
 
    ```bat
-   .venv\Scripts\python -m unittest discover -s tests
+   .venv\Scripts\python tests\run.py
    .venv\Scripts\python tools\build_assets.py --check
    ```
+
+   `tests\run.py` runs the test files side by side and ends with the number of tests. Windows open and close while it
+   runs. One file alone: `.venv\Scripts\python -m unittest discover -s tests -p test_send.py`; without `-p` it runs all
+   of them, one after another.
 
 5. Add a line under **Unreleased** in [CHANGELOG.md](CHANGELOG.md) if a user would notice the change, then open the pull request.

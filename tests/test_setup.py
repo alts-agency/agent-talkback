@@ -8,7 +8,6 @@ import base64
 import gc
 import json
 import os
-import queue
 import socket
 import subprocess
 import sys
@@ -26,7 +25,10 @@ import psutil
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from serving import serve, start  # noqa: E402
+import tailnet  # noqa: E402
 import talkback  # noqa: E402
+from helpers import _reset_pacing_state  # noqa: E402
 
 try:
     import console
@@ -42,11 +44,30 @@ def openrouter(key):
     return {"id": "openrouter", "engine": "openai", "base_url": "https://e.test/v1", "key": key, "sets": [SET]}
 
 
+def looping():
+    """The threads of the program that loop for good: each Speaker and DevicesServer that runs now."""
+    return [thread for thread in threading.enumerate()
+            if isinstance(thread, (talkback.Speaker, talkback.DevicesServer))]
+
+
+def end(thread):
+    """End one of looping() once it did what it is at: one that outlives its test writes into the real talkback.log
+    and asks the real tailscale."""
+    if isinstance(thread, talkback.Speaker):
+        thread.items.put(SimpleNamespace(get=lambda *args: sys.exit()))
+    else:
+        follow = thread.follow
+        thread.settings.data["tailscale_devices"] = False
+        thread.follow = lambda: (follow(), sys.exit())       # once more, which closes its port
+    thread.join(30)
+
+
 class FolderSettings(unittest.TestCase):
     """Settings, log, secrets/ and the program folder all inside a temporary directory."""
 
     def setUp(self):
         self.original = (talkback.SETTINGS, talkback.LOG, talkback.SECRETS, talkback.HERE)
+        self.looped = looping()
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.dir = Path(folder.name)
@@ -54,11 +75,16 @@ class FolderSettings(unittest.TestCase):
         talkback.LOG = self.dir / "talkback.log"
         talkback.SECRETS = self.dir / "secrets"
         talkback.HERE = self.dir
-        talkback._reset_pacing_state()
+        _reset_pacing_state()
         self.addCleanup(self.restore)
+        without_tailscale = mock.patch.object(tailnet, "command", lambda: None)     # a window asks it as it opens
+        without_tailscale.start()
+        self.addCleanup(without_tailscale.stop)
 
     def restore(self):
+        left = [thread for thread in looping() if thread not in self.looped]
         talkback.SETTINGS, talkback.LOG, talkback.SECRETS, talkback.HERE = self.original
+        self.assertEqual(left, [], "it outlives its test, and would write into the real talkback.log: end() it")
 
     def settings(self, data=None):
         if data is not None:
@@ -91,26 +117,12 @@ class Secrets(FolderSettings):
         self.assertEqual(talkback.secret_state(openrouter("file:secrets/openrouter.local")), "missing")
         self.assertFalse(talkback.can_speak(openrouter("file:secrets/openrouter.local")))
 
-    def test_a_key_kept_elsewhere_is_copied_into_secrets(self):
+    def test_a_key_kept_elsewhere_is_read_and_named_as_outside(self):
         outside = self.dir / "elsewhere.local"
         outside.write_text("sk-elsewhere\n", encoding="utf-8")
         source = openrouter(f"file:{outside}")
         self.assertEqual(talkback.secret_state(source), "outside")
-
-        copied = talkback.adopt_key(source)
-        self.assertEqual(Path(copied), self.dir / "secrets" / "openrouter.local")
-        self.assertEqual(source["key"], "file:secrets/openrouter.local")
         self.assertEqual(talkback.key_for(source), "sk-elsewhere")
-        self.assertEqual(talkback.secret_state(source), "ready")
-
-    def test_adopting_a_key_inside_secrets_changes_nothing(self):
-        talkback.save_secret("openrouter", "sk-test-123")
-        source = openrouter("file:secrets/openrouter.local")
-        self.assertEqual(talkback.adopt_key(source), "")
-        self.assertEqual(source["key"], "file:secrets/openrouter.local")
-
-    def test_an_environment_key_is_not_copied(self):
-        self.assertEqual(talkback.adopt_key(openrouter("env:OPENROUTER_API_KEY")), "")
 
     def test_phonon_needs_no_key(self):
         self.assertEqual(talkback.secret_state({"id": "phonon", "engine": "local"}), "ready")
@@ -160,12 +172,10 @@ class Reload(FolderSettings):
     def test_the_console_can_make_the_running_program_reread_settings(self):
         self.settings()
         settings = talkback.Settings()
-        speaker = SimpleNamespace(items=queue.Queue())
+        speaker = talkback.Speaker(settings)
         server = ThreadingHTTPServer(("127.0.0.1", 0), None)
         server.RequestHandlerClass = talkback.make_handler(settings, speaker)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
+        serve(self, server)
 
         saved = json.loads(talkback.SETTINGS.read_text(encoding="utf-8"))
         self.assertEqual(saved["volume"], 100)            # what the console is about to replace
@@ -183,12 +193,10 @@ class Reload(FolderSettings):
     def test_a_test_line_carries_the_one_source_it_may_use(self):
         self.settings()
         settings = talkback.Settings()
-        items = queue.Queue()
+        speaker = talkback.Speaker(settings)
         server = ThreadingHTTPServer(("127.0.0.1", 0), None)
-        server.RequestHandlerClass = talkback.make_handler(settings, SimpleNamespace(items=items))
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
+        server.RequestHandlerClass = talkback.make_handler(settings, speaker)
+        serve(self, server)
         port = server.server_address[1]
 
         body = json.dumps({"text": "Testing Talkback in Guy's voice.", "source": "console",
@@ -196,7 +204,7 @@ class Reload(FolderSettings):
         request = urllib.request.Request(f"http://127.0.0.1:{port}/say", data=body, method="POST",
                                          headers={"Content-Type": "application/json"})
         self.assertEqual(urllib.request.urlopen(request, timeout=2).status, 202)
-        item = items.get(timeout=2)
+        item = speaker.items.get(timeout=2)
         queued = item.pop("queued")
         self.assertIsInstance(queued, float)
         self.assertEqual(item, {"text": "Testing Talkback in Guy's voice.", "source": "console",
@@ -206,12 +214,10 @@ class Reload(FolderSettings):
         """A test speaks one voice without choosing it, so the store arrives as data and never as a pick."""
         self.settings()
         settings = talkback.Settings()
-        items = queue.Queue()
+        speaker = talkback.Speaker(settings)
         server = ThreadingHTTPServer(("127.0.0.1", 0), None)
-        server.RequestHandlerClass = talkback.make_handler(settings, SimpleNamespace(items=items))
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
+        server.RequestHandlerClass = talkback.make_handler(settings, speaker)
+        serve(self, server)
         port = server.server_address[1]
 
         body = json.dumps({"text": "Testing Talkback in nadine's voice.", "source": "console", "only": "openrouter",
@@ -219,7 +225,7 @@ class Reload(FolderSettings):
         request = urllib.request.Request(f"http://127.0.0.1:{port}/say", data=body, method="POST",
                                          headers={"Content-Type": "application/json"})
         self.assertEqual(urllib.request.urlopen(request, timeout=2).status, 202)
-        item = items.get(timeout=2)
+        item = speaker.items.get(timeout=2)
         queued = item.pop("queued")
         self.assertIsInstance(queued, float)
         self.assertEqual(item, {"text": "Testing Talkback in nadine's voice.", "source": "console",
@@ -229,25 +235,22 @@ class Reload(FolderSettings):
         self.settings()
         settings = talkback.Settings()
         server = ThreadingHTTPServer(("127.0.0.1", 0), None)
-        server.RequestHandlerClass = talkback.make_handler(settings, SimpleNamespace(items=queue.Queue()))
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
+        server.RequestHandlerClass = talkback.make_handler(settings, talkback.Speaker(settings))
+        serve(self, server)
         port = server.server_address[1]
         self.assertTrue(console.speaking(port))
+        self.assertEqual(console.program_state(port), {"enabled": True, "hold": False})
         settings["enabled"] = False
         self.assertFalse(console.speaking(port))
 
     def test_the_console_can_switch_speaking_and_the_tray_hears_about_it(self):
         self.settings()
         settings = talkback.Settings()
-        speaker = SimpleNamespace(items=queue.Queue(), stop=threading.Event())
+        speaker = talkback.Speaker(settings)
         painted = []
         server = ThreadingHTTPServer(("127.0.0.1", 0), None)
         server.RequestHandlerClass = talkback.make_handler(settings, speaker, lambda: painted.append(1))
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
+        serve(self, server)
 
         self.assertTrue(console.set_speaking(server.server_address[1], False))
         self.assertFalse(settings["enabled"])
@@ -279,9 +282,7 @@ class SecondCopy(FolderSettings):
                 pass
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Answer)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
+        serve(self, server)
         return server.server_address[1]
 
     def test_two_copies_cannot_share_the_port(self):
@@ -310,7 +311,7 @@ class SecondCopy(FolderSettings):
                 pass
 
         server = talkback.LocalServer(("127.0.0.1", 0), Answer)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        start(server)
         running = [True]
 
         def stop():
@@ -363,6 +364,8 @@ class SecondCopy(FolderSettings):
             served.append(settings["version"])
             self.addCleanup(server.server_close)
             self.addCleanup(server.shutdown)
+            for thread in looping():
+                self.addCleanup(end, thread)
 
         with mock.patch.multiple(talkback, tray=tray, restore_lowered_sounds=lambda: None, keep_pythonw=lambda s: None,
                                  preload_local=lambda s: None, notice=self.fail):
@@ -619,6 +622,7 @@ class ConsoleWords(FolderSettings):
                  "talkback.SETTINGS, talkback.LOG = folder / 'settings.json', folder / 'talkback.log'; "
                  "talkback.SECRETS, talkback.HERE = folder / 'secrets', folder; "
                  "talkback.close_older = lambda port: None; "        # a test never asks the port of a real copy
+                 "import tailnet; tailnet.command = lambda: None; "
                  "import console; w = console.Console(); w.update(); w.destroy()")
         done = subprocess.run([sys.executable, "-c", build, str(self.dir)], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stderr or done.stdout)
@@ -628,10 +632,12 @@ class ConsoleWords(FolderSettings):
         self.addCleanup(gc.collect)       # here, on Tk's thread: a later collection on a server's thread ends the run
         with mock.patch.object(talkback, "close_older", lambda port: None):      # never the port of a real copy
             window = console.Console()
-        with mock.patch.object(window, "winfo_screenheight", return_value=900):
+        window.maxsize(5000, 5000)        # the height is what fit() asks for, not what the real screen allows
+        with mock.patch.object(window, "winfo_screenheight", return_value=600):
             window.fit()
+        window.open_tab("Playback")
         window.update_idletasks()
-        self.assertLessEqual(window.winfo_height(), 780)
+        self.assertLessEqual(window.winfo_height(), 480)
         region = window.scroller.canvas.cget("scrollregion")
         _, _, _, scroll_height = (float(part) for part in region.split())
         canvas_height = window.scroller.canvas.winfo_height()
@@ -814,12 +820,11 @@ class Hardening(FolderSettings):
     def serving(self):
         self.settings()
         settings = talkback.Settings()
-        self.items = queue.Queue()
+        speaker = talkback.Speaker(settings)
+        self.items = speaker.items
         server = ThreadingHTTPServer(("127.0.0.1", 0), None)
-        server.RequestHandlerClass = talkback.make_handler(settings, SimpleNamespace(items=self.items))
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
+        server.RequestHandlerClass = talkback.make_handler(settings, speaker)
+        serve(self, server)
         return server.server_address[1]
 
     def raw(self, port, request):
@@ -890,6 +895,15 @@ class Hardening(FolderSettings):
         self.assertTrue((self.dir / "settings.bad.json").exists())
         self.assertTrue(settings["sources"])
         self.assertIn("built-in settings", talkback.LOG.read_text(encoding="utf-8"))
+
+    def test_a_settings_file_that_holds_no_object_is_set_aside_too(self):
+        """Left in place it would stop every start, and each reply would wait for a Talkback that never comes."""
+        for content in ("[]", "null", "5", '"http://my-pc:47810"', '[{"port": 5000}]'):
+            with self.subTest(content):
+                talkback.SETTINGS.write_text(content, encoding="utf-8")
+                self.assertTrue(talkback.Settings()["sources"])
+                self.assertEqual((self.dir / "settings.bad.json").read_text(encoding="utf-8"), content)
+                self.assertIsInstance(json.loads(talkback.SETTINGS.read_text(encoding="utf-8")), dict)
 
     def test_settings_are_written_whole(self):
         self.settings()

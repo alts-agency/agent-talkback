@@ -16,7 +16,9 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
 import talkback  # noqa: E402
+from helpers import _reset_pacing_state  # noqa: E402
 
 SHIPPED = {source["id"]: source for source in talkback.SOURCES}
 
@@ -61,13 +63,13 @@ class SettingsScratch(unittest.TestCase):
         talkback.LOG = self.dir / "talkback.log"
         talkback.SECRETS = self.dir / "secrets"
         talkback.HERE = self.dir
-        talkback._reset_pacing_state()
+        _reset_pacing_state()
         self.addCleanup(self.restore)
 
     def restore(self):
         talkback.SETTINGS, talkback.LOG, talkback.SECRETS, talkback.HERE = self.original[:4]
         talkback._SPEAK_REQUESTS = self.original[4]
-        talkback._reset_pacing_state()
+        _reset_pacing_state()
 
     def settings(self, data=None):
         if data is None:
@@ -80,8 +82,8 @@ class SettingsScratch(unittest.TestCase):
 
 class WaitTurn(unittest.TestCase):
     def setUp(self):
-        talkback._reset_pacing_state()
-        self.addCleanup(talkback._reset_pacing_state)
+        _reset_pacing_state()
+        self.addCleanup(_reset_pacing_state)
 
     def test_two_requests_to_one_source_are_15_seconds_apart(self):
         times = [0.0, 0.2, 2.0]
@@ -104,8 +106,8 @@ class WaitTurn(unittest.TestCase):
 
 class RestAfter429(unittest.TestCase):
     def setUp(self):
-        talkback._reset_pacing_state()
-        self.addCleanup(talkback._reset_pacing_state)
+        _reset_pacing_state()
+        self.addCleanup(_reset_pacing_state)
         self.logged = []
         log_patch = mock.patch.object(talkback, "log", side_effect=self.logged.append)
         log_patch.start()
@@ -177,7 +179,8 @@ class PiecesInOrder(SettingsScratch):
                             __exit__=lambda *a: False)
 
         path = self.dir / "out.wav"
-        with mock.patch("urllib.request.OpenerDirector.open", side_effect=opened):
+        with mock.patch("urllib.request.OpenerDirector.open", side_effect=opened), \
+                mock.patch.object(talkback, "REQUEST_GAP", 0):         # WaitTurn proves the gap
             talkback.openai_to_file(long_text, entry, "k", str(path), "groq")
         self.assertGreater(len(order), 1)
         self.assertEqual(order, sorted(order, key=order.index))

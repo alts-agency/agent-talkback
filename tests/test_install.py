@@ -20,6 +20,7 @@ import talkback  # noqa: E402
 SCRIPT = ROOT / "install.ps1"
 ONE_LINE = "irm https://raw.githubusercontent.com/alts-agency/agent-talkback/main/install.ps1 | iex"
 POWERSHELL = shutil.which("powershell")
+DOWNLOADING = "Downloading the voice (about 72 MB, once)..."
 
 
 def script():
@@ -71,7 +72,7 @@ class Words(unittest.TestCase):
 
 
 @unittest.skipUnless(POWERSHELL, "no Windows PowerShell here")
-class Run(unittest.TestCase):
+class Installing(unittest.TestCase):
     """The script run as `irm | iex` runs it, with a stand-in zip and TALKBACK_NO_START=1."""
 
     def setUp(self):
@@ -108,6 +109,8 @@ class Run(unittest.TestCase):
         self.assertEqual(len(stopped), 1, out)
         self.assertIn(words, stopped[0])
 
+
+class Run(Installing):
     def test_the_script_parses(self):
         done = subprocess.run([POWERSHELL, "-NoProfile", "-NonInteractive", "-Command",
                                "$e = $null; [void][System.Management.Automation.Language.Parser]::ParseFile("
@@ -135,6 +138,50 @@ class Run(unittest.TestCase):
         self.assertEqual((self.dir / "secrets" / "x.local").read_text(), "dummy")
         self.assertEqual((self.dir / ".venv" / "marker").read_text(), "kept")
 
+    def voice_step(self, download="path.write_bytes(b'x')"):
+        """What is printed by the script's own voice step, with the real talkback.py, a stand-in for each download and
+        a stand-in start: the real one never runs in a test."""
+        self.dir.mkdir(exist_ok=True)
+        (self.dir / "talkback.py").write_text(
+            (ROOT / "talkback.py").read_text(encoding="utf-8") +
+            f"\n\ndef _download(path, url):\n    print('fetched ' + path.name + '\\n', end='')\n    {download}\n",
+            encoding="utf-8")
+        step = re.search(r"(?ms)^        if \(\$env:TALKBACK_NO_START -ne '1'\) \{$.*?^        }$", script()).group(0)
+        env = {k: v for k, v in os.environ.items() if k.upper() not in ("PSMODULEPATH", "TALKBACK_NO_START")}
+        done = subprocess.run(
+            [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command",
+             "$ErrorActionPreference = 'Stop'; function Say($line) { Write-Host $line }; "
+             "function Start-Talkback { Say 'first reply' }; $dir = $env:T_DIR; $venvPython = $env:T_PYTHON\n" + step],
+            capture_output=True, text=True, errors="replace", cwd=self.tmp, timeout=120,
+            env={**env, "T_DIR": str(self.dir), "T_PYTHON": sys.executable})
+        lines = done.stdout.splitlines()
+        self.assertEqual(lines[-1:], ["first reply"], done.stdout + done.stderr)
+        return lines[:-1]
+
+    def test_a_first_install_says_it_downloads_the_voice_before_it_does(self):
+        lines = self.voice_step()
+        self.assertEqual(lines[0], DOWNLOADING)
+        self.assertEqual(len(lines), 1 + len(talkback._local_files()))
+        self.assertTrue(all(line.startswith("fetched ") for line in lines[1:]), lines)
+
+    def test_an_update_with_the_voice_there_says_nothing_of_a_download(self):
+        self.voice_step()
+        self.assertEqual(self.voice_step(), [])
+
+    def test_a_download_broken_off_is_said_and_finished(self):
+        self.voice_step()
+        for name in ("model.q8.gguf", "voices/Tilly.safetensors"):
+            (self.dir / "voice" / name).unlink()
+        lines = self.voice_step()
+        self.assertEqual(lines[0], DOWNLOADING)
+        self.assertEqual(sorted(lines[1:]), ["fetched Tilly.safetensors", "fetched model.q8.gguf"])
+        self.assertEqual(self.voice_step(), [])
+
+    def test_a_voice_that_does_not_download_is_said_and_the_start_goes_on(self):
+        lines = self.voice_step("raise OSError('no network')")
+        self.assertEqual((lines[0], lines[-1]), (DOWNLOADING, "The voice did not download (the message is above). "
+                                                              "Talkback tries again at your first reply."))
+
     def test_a_zip_that_cannot_be_read_stops_with_one_line(self):
         self.assert_stopped(self.install(TALKBACK_ZIP=str(self.tmp / "none.zip")), "none.zip")
         self.assertFalse(self.dir.exists())
@@ -144,47 +191,6 @@ class Run(unittest.TestCase):
         (self.dir / "requirements.txt").write_text("theirs")
         self.assert_stopped(self.install(), "not a Talkback folder")
         self.assertEqual((self.dir / "requirements.txt").read_text(), "theirs")
-
-    def running(self, folder, python=sys.executable, script=None, cwd=None):
-        """A stand-in Talkback that only sleeps, started from `folder`."""
-        folder.mkdir(parents=True, exist_ok=True)
-        (folder / "talkback.py").write_text("import time\ntime.sleep(300)\n")
-        process = subprocess.Popen([str(python), script or str(folder / "talkback.py")], cwd=cwd or self.tmp)
-        self.addCleanup(process.wait)
-        self.addCleanup(process.kill)
-        return process
-
-    def test_an_update_stops_the_talkback_of_this_folder_and_no_other(self):
-        mine = self.running(self.dir)
-        nested = self.running(self.dir / "copy")
-        other = self.running(self.tmp / "Agent Talkback 2")
-        out = self.install()
-        self.assertNotIn("Install stopped", out)
-        self.assertIn("Stopping the Talkback", out)
-        mine.wait(timeout=5)
-        self.assertEqual((nested.poll(), other.poll()), (None, None))
-        self.assertEqual((self.dir / "talkback.py").read_text(), "# one\n")
-
-        # started by hand with the folder's own Python and a bare file name
-        (self.dir / "talkback.py").write_text("import time\ntime.sleep(300)\n")
-        by_hand = self.running(self.dir, self.dir / ".venv" / "Scripts" / "python.exe", "talkback.py", self.dir)
-        self.assertNotIn("Install stopped", self.install())
-        by_hand.wait(timeout=5)
-        self.assertEqual((nested.poll(), other.poll()), (None, None))
-
-    def test_a_release_that_cannot_be_fetched_leaves_talkback_running(self):
-        mine = self.running(self.dir)
-        self.assert_stopped(self.install(TALKBACK_ZIP=str(self.tmp / "none.zip")), "none.zip")
-        self.assertIsNone(mine.poll())
-
-    def test_an_update_that_fails_after_stopping_talkback_says_so(self):
-        mine = self.running(self.dir)
-        broken = self.tmp / "broken.zip"
-        with zipfile.ZipFile(broken, "w") as z:
-            z.writestr("talkback.py", "")
-            z.writestr("requirements.txt", "-r not-there.txt\n")      # pip fails without asking the network
-        self.assert_stopped(self.install(TALKBACK_ZIP=str(broken)), "Talkback was stopped")
-        mine.wait(timeout=5)
 
     def test_only_a_talkback_of_this_folder_counts_as_its_own(self):
         here, venv, base = r"C:\A (x)\Talkback", r"C:\A (x)\Talkback\.venv\Scripts\pythonw.exe", r"C:\Py\pythonw.exe"

@@ -40,6 +40,8 @@ written out as full paths.
 5. **Test the sound.** Tell the user they will hear it. From a project folder, run
    `<python> <send> --source <name> --text "Talkback is connected."`, wait about ten seconds and read the end of `talkback.log`
    in the Talkback folder. `spoke` and `ended` mean it worked. `speaking is off` means the user has to click the tray icon.
+   `held` means Hold is on: the user clicks the tray icon to hear it. If other agents replied meanwhile, those that
+   need the user and those that came before it play first.
 6. **Test the hooks.** You cannot see the end of your own turn from inside it. Ask the user to say whether they hear your next reply, and
    to send one message to each other agent you connected. In Codex they first type `/hooks` and trust Talkback's hooks:
    it skips them until then. For a waiting hook, ask the user to leave the next permission question unanswered for ten seconds.
@@ -51,14 +53,15 @@ written out as full paths.
 | To choose by | Do this | What happens to a reply you left out |
 |---|---|---|
 | Agent family | Add Talkback's hook only to the agents that should speak ([Use with your agent](#use-with-your-agent)) | It never reaches Talkback |
-| Folder | In the setup window, open **Voices by Agent** and switch **Active** off | Talkback receives it and logs one line with the folder's name. No voice provider is called, so it uses no credits |
+| Folder | In the setup window, open the tab **Agents** and switch **Active** off | Talkback receives it and logs one line with the folder's name. No voice provider is called, so it uses no credits |
 | Helper | Use one of the two ways under [Helpers](#helpers) | `send.py` sends nothing |
-| Everything | Switch speaking off from [the tray icon](settings.md#the-tray-icon) | Talkback drops it. No voice provider is called |
+| Everything | Right-click [the tray icon](settings.md#the-tray-icon) and untick **Agent Talkback** | Talkback drops it. No voice provider is called |
 
 To let a whole agent family speak except in some folders, add its hook, then switch those folders off. A folder is
 listed after Talkback first speaks for it, so a new one is heard until you switch it off. The switch goes by folder: two
-agents working in the same folder share it. A reply sent over [HTTP](settings.md#http-interface) without a `talker` has no folder
-to switch off.
+agents working in the same folder share it. They also count as one agent in
+[the queue](settings.md#what-is-spoken-first): only the latest of what they sent is heard, a waiting notice included. A
+reply sent over [HTTP](settings.md#http-interface) without a `talker` has no folder to switch off.
 
 ### Helpers
 
@@ -243,10 +246,15 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:47800/say -ContentType appl
 ### When an agent waits for you
 
 An agent that stops to ask permission or to ask a question can sit there unseen. Talkback can announce it: a short
-chime, then `<folder name> is waiting for you.`, in the folder's voice. The name is the one shown in bold in
-**Voices by Agent**.
-A send that names no folder is announced as "An agent is waiting for you." The notice waits its turn behind replies
-that are queued or playing. It is silent when speaking is off or the folder's **Active** switch is off.
+chime, then `<folder name> is waiting for you.`, in the folder's voice. The name is the one shown in bold on
+the tab **Agents** of the setup window.
+A send that names no folder is announced as "An agent is waiting for you." The notice is spoken before every reply
+that waits; only the reply that is playing finishes first. It is silent when speaking is off or the folder's **Active**
+switch is off.
+
+Agents that work in the same folder count as one agent and share one place in the queue. Only the latest of what they
+sent is heard: a waiting notice of one is dropped when the other sends something before it was spoken. Agents in folders
+of their own do not affect each other. [What is spoken first](settings.md#what-is-spoken-first) has the whole order.
 
 Each agent needs a hook for it, beside the one that sends its replies. The hook runs `send.py` with `--waiting`.
 `send.py` reads the hook's JSON for the folder and the session id, and sends none of its words, so the command or
@@ -282,7 +290,9 @@ Add a `Notification` hook to the same `settings.json` as the `Stop` hook, inside
 
 In a terminal, Claude Code runs it when a permission prompt or a form from an MCP server has waited about six seconds
 without you typing. To be told when Claude Code has finished and you have typed nothing for about a minute, add
-`|idle_prompt` to the matcher. That notice follows the reply you already heard.
+`|idle_prompt` to the matcher. Claude Code sends that notice after its reply. If the reply still waits in
+the queue by then, the notice [takes its place](settings.md#what-is-spoken-first): you hear that the agent waits for you, and
+not the reply itself. Leave `|idle_prompt` out if you want to hear every reply.
 
 #### Codex
 
@@ -374,9 +384,19 @@ your agent's instructions file (`AGENTS.md`, `CLAUDE.md` or similar):
 > Start every reply with a one-paragraph `**In short:**` summary. Add a `**From you:**` paragraph when you need
 > something from me.
 
+Start the two parts with `In short:` and `From you:`. Bold is not needed. `From you:` starts a new line, or follows
+on the same line right after a full stop:
+
+> In short: The audit is done. From you: Is the page fine?
+
+A summary without `From you:`, such as `In short: The audit is done.`, only counts when the label is bold. Keep both
+labels out of code blocks.
+
 Talkback speaks from the `**In short:**` paragraph to the end of the `**From you:**` paragraph after it. A reply
 without that header is spoken whole when it is short and plain. Otherwise Talkback speaks its first sentence or two.
-Replies are spoken one at a time.
+Replies are spoken one at a time, and one whose `**From you:**` paragraph asks something goes
+[before the others](settings.md#what-is-spoken-first). To hear only what an agent needs from you, without the summary,
+switch on [**Skip summaries**](settings.md#playback) on the tab **Playback** of the setup window.
 
 ### What each agent sends
 
@@ -391,3 +411,104 @@ Replies are spoken one at a time.
 | Plain HTTP | `text` in `POST /say` | none, unless you add `talker` |
 
 If `CLAUDE_PROJECT_DIR` is set, any hook uses it.
+
+## An agent on another computer
+
+Agents on your other computers can speak on the PC in front of you. This works only with
+[Tailscale](https://tailscale.com/download), an app that joins your own computers into one private network.
+
+What you need:
+
+- On the PC that speaks: Windows with Talkback running, and Tailscale.
+- On the other computer: Tailscale and Python 3. It needs no Talkback and no packages, only `send.py`.
+- Both signed in to the same Tailscale account. A device that belongs to a tag has no account, so it is refused.
+
+The other computer can be a Windows PC, a Mac or a Linux computer. `send.py` uses only what comes with Python.
+
+### With Add a computer
+
+On the PC that speaks, open the tab **General** of the setup window and click **+ Add a computer** beside the heading
+**Your other computers**. While Tailscale runs, this also switches **Tailscale devices** on. The window shows four steps.
+Each gets its tick by itself, and you can do them in any order:
+
+1. Tailscale runs on this PC. If it does not, **Get Tailscale** opens the download page.
+2. Install Tailscale on the other computer and sign in with the same account. **Copy link** copies the address of the
+   download page. The tick comes when Tailscale lists a computer that has not spoken here yet.
+3. Click **Copy setup** and paste the text to an AI agent on the other computer. That agent fetches `send.py`, asks which
+   agents should speak, sets their hooks and sends a test reply.
+4. Ask that agent anything. You hear its reply on this PC, and the step says that the other computer is connected.
+
+You can close the window before the last tick. The other computer is listed on the tab **General** once it has spoken.
+
+### By hand
+
+`<address>` is `http://<full name>:47810`: the full Tailscale name of the PC that speaks, such as
+`my-pc.tail1234.ts.net`, and the `tailscale_port` from its `settings.json`. Use the name: Tailscale answers its bare
+address with `404`.
+
+1. On the other computer, make a folder `.talkback` in your home folder. If it is there already, keep what is in it.
+2. Download `<address>/send.py` into that folder. This step shows that the connection works. If it fails, see
+   [When send.py cannot be fetched](#when-sendpy-cannot-be-fetched).
+
+   ```sh
+   mkdir -p ~/.talkback
+   curl -f -o ~/.talkback/send.py http://my-pc.tail1234.ts.net:47810/send.py
+   ```
+
+3. Write `settings.json` beside it:
+
+   ```json
+   {"address": "http://my-pc.tail1234.ts.net:47810"}
+   ```
+
+4. Add the hooks from [Use with your agent](#use-with-your-agent), and from
+   [When an agent waits for you](#when-an-agent-waits-for-you) if you want those. In place of the Windows paths there, use
+   that computer's Python 3 and its `send.py`, both as full paths: a hook may not know `~` or `python3`. For Claude Code
+   on a Mac, in `~/.claude/settings.json`:
+
+   ```json
+   {
+     "hooks": {
+       "Stop": [
+         {
+           "hooks": [
+             {
+               "type": "command",
+               "command": "/usr/bin/python3",
+               "args": ["/Users/<your name>/.talkback/send.py", "--source", "claude"],
+               "timeout": 15,
+               "async": true
+             }
+           ]
+         }
+       ]
+     }
+   }
+   ```
+
+   On Linux the home folder is `/home/<your name>`. `which python3` prints the full path of Python.
+5. From a project folder, send a test reply and listen on the PC that speaks. A reply under 10 characters is not spoken.
+
+   ```sh
+   /usr/bin/python3 ~/.talkback/send.py --source claude --text "Talkback is connected to this computer."
+   ```
+
+`send.py` waits at most 3 seconds and says nothing when it fails, so your agent carries on when the PC that speaks is
+off. That reply is not spoken later.
+
+### Remove and Allow
+
+On the PC that speaks, the tab **General** of the setup window has a row under **Tailscale devices** for each computer
+that has sent something: its name and when it was last heard. The rows show while **Tailscale devices** is on and
+Tailscale runs. **Remove** shuts that computer out at once: its replies are not spoken and it cannot fetch `send.py`.
+Its agents carry on and notice nothing. **Allow** lets it speak again.
+
+### When send.py cannot be fetched
+
+- Talkback must be running on the PC that speaks, with **Tailscale devices** switched on, on the tab **General** of its
+  setup window.
+- Tailscale must be running on both computers, signed in to the same account.
+- If the tab **General** says `Removed` under the other computer's name, click **Allow**.
+- Look at the end of `talkback.log` in the Talkback folder on the PC that speaks. It says when the port is taken. Then set
+  another `tailscale_port` in [`settings.json`](settings.md#voices-in-settingsjson), choose **Reload settings** in the tray
+  menu, and give the other computer the new setup from **+ Add a computer** on the tab **General**: the address has changed.

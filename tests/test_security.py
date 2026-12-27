@@ -13,7 +13,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import unittest
 import urllib.error
 import urllib.request
@@ -27,6 +26,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 import send  # noqa: E402
 import talkback  # noqa: E402
+from serving import serve  # noqa: E402
 import test_setup  # noqa: E402
 from test_setup import FolderSettings  # noqa: E402
 
@@ -76,6 +76,7 @@ class Guarantee3PrivateAudio(Speaking):
         self.addCleanup(temp.cleanup)
         self.temp = Path(temp.name).resolve()                 # stands in for %TEMP%
         for patch in (mock.patch.object(tempfile, "tempdir", str(self.temp)),
+                      mock.patch.object(talkback, "REQUEST_GAP", 0),       # test_pacing proves the gap
                       mock.patch.object(talkback, "AUDIO", None)):
             patch.start()
             self.addCleanup(patch.stop)
@@ -203,9 +204,7 @@ class F2NegativeLength(FolderSettings):
 class LocalServers(unittest.TestCase):
     def local_server(self, handler_class):
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler_class)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
+        serve(self, server)
         return server.server_address[1]
 
 

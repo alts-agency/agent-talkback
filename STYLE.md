@@ -42,7 +42,7 @@ The point of the design is that people add their own without editing ours.
   changes its terms. In code and the setup window, only Phonon is called free.
 
 ## Data formats
-- Settings keys are `lower_snake` with one meaning each. A new key needs a default, a line in the README, and
+- Settings keys are `lower_snake` with one meaning each. A new key needs a default, a line in `docs/settings.md`, and
   must be harmless when absent.
 - HTTP: JSON in, JSON out, lowercase keys, `202` for accepted. The API never returns key paths, key values or
   anything else that describes the machine.
@@ -56,9 +56,12 @@ The point of the design is that people add their own without editing ours.
   sign. `tools/build_assets.py` draws every icon asset from that path; `assets/social-preview.png` is a render of
   `social/preview.html` at 1280x640, built in HTML on purpose so the GitHub card is typography, not a drawing.
   Assets are never hand-edited.
-- Palette: black `#000000` badge, white `#FFFFFF` chevron, grey `#75797F` while speaking is off.
-- State is carried by colour and by the tray title, so a greyscale screenshot and a screen reader both still say
-  whether it is on.
+- Palette: black `#000000` badge, white `#FFFFFF` chevron, grey `#75797F` while speaking is off, mint `#8FCFC2` bars
+  while replies are held.
+- While Talkback holds, the tray shows two upright bars in place of the chevron, on the same badge. They are as tall as the
+  chevron's longer side (0.60 of the square); a bar and the gap are each 14/48 of that height. No asset shows them.
+- State is carried by colour, by shape while holding, and by the tray title, so a greyscale screenshot and a screen
+  reader both still say whether it is on or holding.
 - Everything is drawn at 4× and scaled down; 16 px must read in a taskbar without explanation.
 - The mark exists in: the tray, the window and taskbar icon, the end card of the demo clip in `README.md`
   (`docs/images/demo.gif`), the GitHub social preview (`assets/social-preview.png`, rendered from

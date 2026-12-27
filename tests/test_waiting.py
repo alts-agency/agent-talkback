@@ -19,6 +19,8 @@ from array import array
 from pathlib import Path
 from unittest import mock
 
+from serving import serve
+from test_setup import end
 from test_sources import ROOT, SettingsFile, talkback
 from test_voices_by_agent import A, B, row, talker, two_providers
 import send
@@ -174,12 +176,10 @@ class FromTheHookToTheSpeaker(Speakers):
     """The real input path: send.py as a hook runs it, the real server and its queue; only synthesis and the player
     are stubs. send.py is a copy in the temporary folder, so it reads that port and never that of a Talkback in use."""
 
-    def test_a_hook_prints_nothing_exits_0_and_is_heard_after_the_reply_before_it(self):
+    def test_a_hook_prints_nothing_exits_0_and_is_heard_before_the_reply_that_waits(self):
         speaker = talkback.Speaker(self.config)
         server = talkback.LocalServer(("127.0.0.1", 0), talkback.make_handler(self.config, speaker))
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
+        serve(self, server)
         port = server.server_address[1]
         with tempfile.TemporaryDirectory() as folder:
             program = Path(folder) / "program"
@@ -196,13 +196,15 @@ class FromTheHookToTheSpeaker(Speakers):
                                      input=json.dumps(payload).encode("utf-8"), capture_output=True, env=env,
                                      timeout=30)
                 self.assertEqual((ran.returncode, ran.stdout, ran.stderr), (0, b"", b""), source)
-        items = [speaker.items.get(timeout=2) for _ in range(1 + len(HOOKS))]
-        self.assertEqual([item.get("waiting", False) for item in items], [False, True, True, True, True])
+        self.assertEqual(speaker.items.qsize(), 2)         # four notices of one folder have one place
+        items = [speaker.items.get(timeout=2) for _ in range(2)]
+        self.assertEqual([(item["source"], item.get("waiting", False)) for item in items],
+                         [(list(HOOKS)[-1], True), ("test", False)])
         with self.patched():
-            for item in items[:2]:
+            for item in items:
                 speaker.speak(item["text"], item["source"], talker=item["talker"], waiting=item.get("waiting", False))
-        self.assertEqual(self.heard, [("asked", "The build is green again."), ("played", "line"),
-                                      ("asked", "shop is waiting for you."), ("played", "chime"), ("played", "line")])
+        self.assertEqual(self.heard, [("asked", "shop is waiting for you."), ("played", "chime"), ("played", "line"),
+                                      ("asked", "The build is green again."), ("played", "line")])
 
     def test_the_speaker_thread_takes_a_waiting_item_from_the_queue(self):
         speaker, done = talkback.Speaker(self.config), threading.Event()
@@ -210,6 +212,7 @@ class FromTheHookToTheSpeaker(Speakers):
                 mock.patch.object(talkback, "_com_init"):
             speaker.items.put({"text": "", "source": "test", "talker": None, "waiting": True})
             speaker.start()
+            self.addCleanup(end, speaker)
             self.assertTrue(done.wait(2))
         self.assertIs(speak.call_args.args[-1], True)
 

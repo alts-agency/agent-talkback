@@ -8,24 +8,28 @@ Each folder an agent runs in gets an identity, `.talkback.json`, on its first se
 """
 import argparse
 import base64
+import http.client
 import json
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
 
 HERE = Path(__file__).parent
 PORT = 47800
+ADDRESS_SECONDS = 3      # the most an agent waits for the Talkback at another address
 ID_FILE = ".talkback.json"
 
 
-def post(port, text, source, only=None, set_name=None, voice=None, talker=None, waiting=False):
-    """Queue one reply, or with `waiting` the notice that an agent waits. `only` names the one source, `voice` the one
-    voice, which is how the console tests."""
+def _body(text, source, only=None, set_name=None, voice=None, talker=None, waiting=False):
+    """The JSON of one reply, or with `waiting` of the notice that an agent waits. `only` names the one source, `voice`
+    the one voice, which is how the console tests."""
     body = {"text": text, "source": source}
     if waiting:
         body["waiting"] = True
@@ -35,18 +39,58 @@ def post(port, text, source, only=None, set_name=None, voice=None, talker=None, 
         body.update(voice=voice, set=set_name or "")
     if talker:
         body["talker"] = talker
-    req = urllib.request.Request(f"http://127.0.0.1:{port}/say", method="POST",
-                                 data=json.dumps(body).encode("utf-8"),
+    return json.dumps(body).encode("utf-8")
+
+
+def post(port, *args):
+    """Queue one reply or notice, the arguments of _body(), on this PC."""
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/say", method="POST", data=_body(*args),
                                  headers={"Content-Type": "application/json"})
     urllib.request.urlopen(req, timeout=1).read()
 
 
+def post_to_address(address, body):
+    """Post once to `address`/say. True when it was taken; anything else is a silent False, ADDRESS_SECONDS at most.
+
+    http.client uses no proxy and follows no redirect. The wait is on a thread because a socket's timeout covers neither
+    the name lookup nor the whole answer.
+    """
+    taken = []
+
+    def attempt():
+        try:
+            url = urllib.parse.urlsplit(address.strip().rstrip("/") + "/say")
+            if url.scheme != "http":
+                return
+            connection = http.client.HTTPConnection(url.hostname, url.port or 80, timeout=ADDRESS_SECONDS)
+            connection.request("POST", url.path, body, {"Content-Type": "application/json"})
+            if 200 <= connection.getresponse().status < 300:
+                taken.append(True)
+        except Exception:                                     # an agent is never held up or failed
+            pass
+
+    thread = threading.Thread(target=attempt, daemon=True)
+    thread.start()
+    thread.join(ADDRESS_SECONDS)
+    return bool(taken)
+
+
+def saved_settings():
+    """settings.json as a dict: {} when there is none, None when it cannot be read.
+
+    json.loads() is given the bytes, so it also reads the UTF-16 that PowerShell's `>` writes."""
+    try:
+        saved = json.loads((HERE / "settings.json").read_bytes())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        return None
+    return saved if isinstance(saved, dict) else None
+
+
 def saved_setting(name, default):
     """One value from settings.json; a missing or broken file never stops a reply."""
-    try:
-        return json.loads((HERE / "settings.json").read_text(encoding="utf-8")).get(name, default)
-    except (OSError, ValueError):
-        return default
+    return (saved_settings() or {}).get(name, default)
 
 
 def _hook(raw):
@@ -120,18 +164,27 @@ def _encoded(script):
 
 
 def deliver(text, source="agent", port=None, only=None, set_name=None, voice=None, talker=None, waiting=False):
-    """Queue this text, starting Talkback if it is not running. True when the program took it."""
-    port = port or saved_setting("port", PORT)
+    """Queue this text, starting Talkback if it is not running. True when the program took it.
+
+    With an `address` in settings.json it goes there, and no Talkback is ever started. Nor is one when the file cannot
+    be read and there is no talkback.py here: this is another computer, and its address is lost."""
+    settings = saved_settings()
+    if settings is None and not (HERE / "talkback.py").is_file():
+        return False
+    settings = settings or {}
+    address = settings.get("address", "")
+    if address:
+        return post_to_address(address, _body(text, source, only, set_name, voice, talker, waiting))
     try:
-        post(port, text, source, only, set_name, voice, talker, waiting)
+        post(port or settings.get("port", PORT), text, source, only, set_name, voice, talker, waiting)
         return True
     except OSError:
         pass
     start_talkback()
     for _ in range(50):
         time.sleep(0.1)
-        try:
-            post(port, text, source, only, set_name, voice, talker, waiting)
+        try:                      # the port is read again: Talkback puts a file it cannot read aside, with its port
+            post(port or saved_setting("port", PORT), text, source, only, set_name, voice, talker, waiting)
             return True
         except OSError:
             continue

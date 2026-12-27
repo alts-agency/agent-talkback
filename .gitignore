@@ -4,6 +4,13 @@ __pycache__/
 .pytest_cache/
 settings.json
 settings.bad.json
+settings.bad.*.json
+settings.json.*.tmp
+door.json
+door.json.tmp
+devices.json
+devices.bad.json
+devices.json.tmp
 secrets/*
 !secrets/README.md
 voice/

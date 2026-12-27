@@ -21,6 +21,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 import talkback  # noqa: E402
+from helpers import _reset_pacing_state, _strip_for_speech  # noqa: E402
+from serving import serve  # noqa: E402
 from test_pacing import SHIPPED, SettingsScratch  # noqa: E402
 
 REPLY = "**In short:** The build is green. **From you:** Nothing."
@@ -330,7 +332,7 @@ class Speaking(Local):
 
     def test_the_waiting_chime_still_comes_first_and_other_sounds_are_lowered_around_both(self):
         @talkback.contextlib.contextmanager
-        def lowered(level):
+        def lowered(level, *kept):
             self.events.append("down")
             yield
             self.events.append("up")
@@ -347,11 +349,11 @@ class RefusedKeys(Local):
 
     def test_a_refused_key_rests_its_set_for_an_hour_and_the_log_says_the_status(self):
         for code in (401, 402, 403):
-            talkback._reset_pacing_state()
+            _reset_pacing_state()
             talkback.rest_source("groq", self.error(code), "Orpheus")
             self.assertEqual(talkback.resting_seconds("groq", "Orpheus"), 3600)
             self.assertIn(f"groq/Orpheus rests 3600 s after a {code}\n", talkback.LOG.read_text(encoding="utf-8"))
-        talkback._reset_pacing_state()
+        _reset_pacing_state()
         talkback.rest_source("groq", self.error(500), "Orpheus")
         self.assertEqual(talkback.resting_seconds("groq", "Orpheus"), 0)
 
@@ -365,9 +367,7 @@ class RefusedKeys(Local):
     def test_reload_from_the_setup_window_makes_a_new_key_usable_at_once(self):
         config = self.settings()
         server = ThreadingHTTPServer(("127.0.0.1", 0), talkback.make_handler(config, None))
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
+        serve(self, server)
         talkback.rest_source("groq", self.error(401), "Orpheus")
         urllib.request.urlopen(urllib.request.Request(
             f"http://127.0.0.1:{server.server_address[1]}/reload", method="POST", data=json.dumps({}).encode(),
@@ -377,24 +377,24 @@ class RefusedKeys(Local):
 
 class Backticks(unittest.TestCase):
     def test_code_in_backticks_is_spoken_without_them(self):
-        self.assertEqual(talkback._strip_for_speech("Run `send.py` with `--quiet`."), "Run send.py with --quiet.")
+        self.assertEqual(_strip_for_speech("Run `send.py` with `--quiet`."), "Run send.py with --quiet.")
 
     def test_a_long_path_is_spoken_as_its_last_part(self):
         for path in ("C:/Users/someone/projects/talkback/talkback.py", r"C:\Program Files\A Very Long Name\talkback.py",
                      "tests/replies/deeply/nested/folder/talkback.py"):
-            self.assertEqual(talkback._strip_for_speech(f"See `{path}` now."), "See talkback.py now.")
-        self.assertEqual(talkback._strip_for_speech("See `tests/replies/a.md`."), "See tests/replies/a.md.")
+            self.assertEqual(_strip_for_speech(f"See `{path}` now."), "See talkback.py now.")
+        self.assertEqual(_strip_for_speech("See `tests/replies/a.md`."), "See tests/replies/a.md.")
         long_command = "python -m unittest discover -s tests --verbose"
-        self.assertEqual(talkback._strip_for_speech(f"`{long_command}`"), long_command)
+        self.assertEqual(_strip_for_speech(f"`{long_command}`"), long_command)
 
     def test_underscores_inside_a_word_are_kept(self):
-        self.assertEqual(talkback._strip_for_speech("`snake_case_name` and other_name_here."),
+        self.assertEqual(_strip_for_speech("`snake_case_name` and other_name_here."),
                          "snake_case_name and other_name_here.")
-        self.assertEqual(talkback._strip_for_speech("An _emphasised_ and __strong__ word, _a_snake_case_ too."),
+        self.assertEqual(_strip_for_speech("An _emphasised_ and __strong__ word, _a_snake_case_ too."),
                          "An emphasised and strong word, a_snake_case too.")
 
     def test_fenced_blocks_stay_unspoken(self):
-        self.assertEqual(talkback._strip_for_speech("Done.\n```\nrm_all `x`\n```"), "Done.")
+        self.assertEqual(_strip_for_speech("Done.\n```\nrm_all `x`\n```"), "Done.")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,110 @@
+{
+ "Version": "1.104.5-t788384763-gd9218e278",
+ "TUN": true,
+ "BackendState": "Running",
+ "HaveNodeKey": true,
+ "AuthURL": "",
+ "TailscaleIPs": [
+  "100.101.10.10",
+  "fd7a:115c:a1e0::1111:2222"
+ ],
+ "Self": {
+  "ID": "nSelfCNTRL",
+  "NodeID": 1,
+  "PublicKey": "nodekey:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "HostName": "STUDYDESKTOP-01",
+  "DNSName": "studydesktop-01.tail0000.ts.net.",
+  "OS": "windows",
+  "UserID": 1234567890123456,
+  "TailscaleIPs": [
+   "100.101.10.10",
+   "fd7a:115c:a1e0::1111:2222"
+  ],
+  "AllowedIPs": [
+   "100.101.10.10/32",
+   "fd7a:115c:a1e0::1111:2222/128"
+  ],
+  "Addrs": null,
+  "CurAddr": "",
+  "Relay": "sin",
+  "PeerRelay": "",
+  "RxBytes": 0,
+  "TxBytes": 0,
+  "Created": "2026-10-04T07:10:26.767354322Z",
+  "LastWrite": "0001-01-01T00:00:00Z",
+  "LastSeen": "0001-01-01T00:00:00Z",
+  "LastHandshake": "0001-01-01T00:00:00Z",
+  "Online": true,
+  "ExitNode": false,
+  "ExitNodeOption": false,
+  "Active": false,
+  "PeerAPIURL": [],
+  "TaildropTarget": 0,
+  "NoFileSharingReason": "",
+  "Capabilities": [],
+  "InNetworkMap": true,
+  "InMagicSock": false,
+  "InEngine": false,
+  "KeyExpiry": "2027-04-02T07:10:26Z"
+ },
+ "Health": [],
+ "MagicDNSSuffix": "tail0000.ts.net",
+ "CurrentTailnet": {
+  "Name": "someone@example.test",
+  "StableID": "tExampleCNTRL",
+  "MagicDNSSuffix": "tail0000.ts.net",
+  "MagicDNSEnabled": true
+ },
+ "CertDomains": null,
+ "ExtraRecords": null,
+ "Peer": {
+  "nodekey:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
+   "ID": "nExamplePC11CNTRL",
+   "NodeID": 1,
+   "PublicKey": "nodekey:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "HostName": "TravelLaptop01",
+   "DNSName": "travellaptop01.tail0000.ts.net.",
+   "OS": "windows",
+   "UserID": 1234567890123456,
+   "TailscaleIPs": [
+    "100.64.10.20",
+    "fd7a:115c:a1e0::3333:4444"
+   ],
+   "AllowedIPs": [
+    "100.64.10.20/32",
+    "fd7a:115c:a1e0::3333:4444/128"
+   ],
+   "Addrs": null,
+   "CurAddr": "",
+   "Relay": "sin",
+   "PeerRelay": "",
+   "RxBytes": 1974633936,
+   "TxBytes": 3520478192,
+   "Created": "2026-10-04T07:10:16.072528224Z",
+   "LastWrite": "2026-12-24T02:54:29.7436162+08:00",
+   "LastSeen": "0001-01-01T00:00:00Z",
+   "LastHandshake": "2026-12-24T02:52:53.8315571+08:00",
+   "Online": true,
+   "ExitNode": false,
+   "ExitNodeOption": false,
+   "Active": true,
+   "PeerAPIURL": [],
+   "TaildropTarget": 1,
+   "NoFileSharingReason": "",
+   "InNetworkMap": true,
+   "InMagicSock": true,
+   "InEngine": true,
+   "KeyExpiry": "2027-04-02T07:10:16Z",
+   "Capabilities": []
+  }
+ },
+ "User": {
+  "1234567890123456": {
+   "ID": 1234567890123456,
+   "LoginName": "someone@example.test",
+   "DisplayName": "Someone",
+   "ProfilePicURL": ""
+  }
+ },
+ "ClientVersion": null
+}
